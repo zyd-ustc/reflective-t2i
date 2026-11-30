@@ -51,24 +51,88 @@ def _preflight(hosts: list[str], output: Path, *, resuming: bool) -> None:
             raise RuntimeError(f"Host {host} not fully idle ({idle}/8 NPU packages)")
 
 
+def _wait_all_idle(hosts: list[str], timeout_s: int = 180) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        all_ok = True
+        for idx, host in enumerate(hosts):
+            res = subprocess.run(
+                _remote(host, idx, "npu-smi info | grep -c 'No running processes found in NPU '"),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            idle = res.stdout.strip().splitlines()[-1] if (res.returncode == 0 and res.stdout.strip()) else "0"
+            if idle != "8":
+                all_ok = False
+                break
+        if all_ok:
+            return
+        time.sleep(10)
+
+
+def _wait_for_run(hosts: list[str], output: Path, log_dir: Path, poll_s: int = 30) -> None:
+    pid_file = log_dir / "node0.pid"
+    complete_file = output / "complete.json"
+    # Wait briefly for node0.pid to appear
+    for _ in range(30):
+        if pid_file.exists():
+            break
+        time.sleep(1)
+    if not pid_file.exists():
+        raise RuntimeError(f"Missing node0 pid file after launch: {pid_file}")
+    pid = int(pid_file.read_text(encoding="utf-8").strip())
+    while True:
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except ProcessLookupError:
+            alive = False
+        except PermissionError:
+            alive = True
+        if not alive:
+            break
+        time.sleep(poll_s)
+    if not complete_file.exists():
+        raise RuntimeError(f"64-NPU training exited without complete.json (check {log_dir / 'node0.log'})")
+    _wait_all_idle(hosts, timeout_s=180)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", required=True, help="Path to reflective_t2i_v1 64-NPU JSON config")
     p.add_argument("--output", required=True, help="Output directory for checkpoints and logs")
+    p.add_argument("--stage2", action="store_true", help="Apply cfg['stage2_anneal'] overrides")
     p.add_argument("--manifest", default=None, help="Optional manifest glob override")
     p.add_argument("--max-steps", type=int, default=None)
+    p.add_argument("--save-every", type=int, default=None)
+    p.add_argument("--grad-accum", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--lr-final", type=float, default=None)
+    p.add_argument("--warmup-steps", type=int, default=None)
+    p.add_argument("--soar-warmup-steps", type=int, default=None)
+    p.add_argument("--move-oversample", type=int, default=None)
+    p.add_argument("--rewind-min-progress", type=float, default=None)
+    p.add_argument("--rewind-prob", type=float, default=None)
+    p.add_argument("--rewind-non-move-prob", type=float, default=None)
+    p.add_argument("--init-weights", default=None, help="Warm-start corrector EMA weights (.pt)")
     p.add_argument("--resume", default=None)
     p.add_argument("--master-port", type=int, default=30051)
     p.add_argument("--code", default=str(CODE))
     p.add_argument("--python", default=DEFAULT_PY)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--skip-preflight", action="store_true")
+    p.add_argument("--wait", action="store_true", help="Block until training finishes and verify complete.json")
     args = p.parse_args()
 
     cfg_path = Path(args.config).resolve()
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if cfg.get("protocol") != "reflective_t2i_v1":
         raise ValueError(f"Expected reflective_t2i_v1 config, got {cfg.get('protocol')}")
+
+    tcfg = dict(cfg["training"])
+    if args.stage2:
+        tcfg.update(cfg.get("stage2_anneal", {}))
 
     vc_hosts = [item.strip() for item in os.environ.get("VC_WORKER_HOSTS", "").split(",") if item.strip()]
     hosts = vc_hosts if (not args.dry_run or len(vc_hosts) == 4) else ["node0", "node1", "node2", "node3"]
@@ -79,9 +143,18 @@ def main() -> None:
     code = Path(args.code).resolve()
     helper = code / "scripts/start_train_node.py"
 
-    max_steps = args.max_steps or int(cfg["training"].get("max_steps", 12000))
-    save_every = int(cfg["training"].get("save_every", 1000))
-    grad_accum = int(cfg["training"].get("grad_accum", 1))
+    manifest = args.manifest or tcfg.get("manifest_glob")
+    max_steps = args.max_steps if args.max_steps is not None else int(tcfg.get("max_steps", 9375))
+    save_every = args.save_every if args.save_every is not None else int(tcfg.get("save_every", 1875))
+    grad_accum = args.grad_accum if args.grad_accum is not None else int(tcfg.get("grad_accum", 1))
+    lr = args.lr if args.lr is not None else tcfg.get("lr")
+    lr_final = args.lr_final if args.lr_final is not None else tcfg.get("lr_final")
+    warmup_steps = args.warmup_steps if args.warmup_steps is not None else tcfg.get("warmup_steps")
+    soar_warmup_steps = args.soar_warmup_steps if args.soar_warmup_steps is not None else tcfg.get("soar_warmup_steps")
+    move_oversample = args.move_oversample if args.move_oversample is not None else tcfg.get("move_oversample")
+    rewind_min = args.rewind_min_progress if args.rewind_min_progress is not None else tcfg.get("rewind_min_progress")
+    rewind_prob = args.rewind_prob if args.rewind_prob is not None else tcfg.get("rewind_prob")
+    rewind_non_move = args.rewind_non_move_prob if args.rewind_non_move_prob is not None else tcfg.get("rewind_non_move_prob")
 
     py_path = f"{code}:{cfg['generator'].get('zimage_core_src') or DEFAULT_ZIMAGE_CORE}:{DEFAULT_SD35_DEPS}"
     launch_env = {
@@ -113,8 +186,26 @@ def main() -> None:
             "--grad-accum", str(grad_accum),
             "--device", "npu:0",
         ]
-        if args.manifest:
-            cmd += ["--manifest", args.manifest]
+        if manifest:
+            cmd += ["--manifest", str(manifest)]
+        if lr is not None:
+            cmd += ["--lr", str(lr)]
+        if lr_final is not None:
+            cmd += ["--lr-final", str(lr_final)]
+        if warmup_steps is not None:
+            cmd += ["--warmup-steps", str(warmup_steps)]
+        if soar_warmup_steps is not None:
+            cmd += ["--soar-warmup-steps", str(soar_warmup_steps)]
+        if move_oversample is not None:
+            cmd += ["--move-oversample", str(move_oversample)]
+        if rewind_min is not None:
+            cmd += ["--rewind-min-progress", str(rewind_min)]
+        if rewind_prob is not None:
+            cmd += ["--rewind-prob", str(rewind_prob)]
+        if rewind_non_move is not None:
+            cmd += ["--rewind-non-move-prob", str(rewind_non_move)]
+        if args.init_weights:
+            cmd += ["--init-weights", str(Path(args.init_weights).resolve())]
         if args.resume:
             cmd += ["--resume", str(Path(args.resume).resolve())]
 
@@ -137,6 +228,9 @@ def main() -> None:
             raise RuntimeError(f"Failed to launch node {item['node']} ({item['host']}): {res.stderr}")
         time.sleep(0.5)
     print(f"Launched 64-NPU reflective_t2i_v1 training -> {output} (logs: {log_dir})", flush=True)
+    if args.wait:
+        _wait_for_run(hosts, output, log_dir)
+        print(f"Completed 64-NPU training -> {output}", flush=True)
 
 
 if __name__ == "__main__":

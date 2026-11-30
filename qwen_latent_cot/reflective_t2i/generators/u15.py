@@ -339,8 +339,14 @@ class U15Adapter(GeneratorAdapter):
                 lora_rank=int(config.lora_rank),
             )
             if config.init_weights_path:
-                sd = torch.load(config.init_weights_path, map_location="cpu", weights_only=False)
-                self.corrector.load_state_dict_trainable(sd, strict=True)
+                distributed = dist.is_initialized() and dist.get_world_size() > 1
+                if not distributed or dist.get_rank() == 0:
+                    sd = torch.load(config.init_weights_path, map_location="cpu", weights_only=False)
+                    self.corrector.load_state_dict_trainable(sd, strict=True)
+                    del sd
+                if distributed:
+                    for p in self.corrector.trainable_parameters().values():
+                        dist.broadcast(p.data, src=0)
 
     @classmethod
     def from_pretrained(

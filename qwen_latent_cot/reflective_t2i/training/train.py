@@ -277,8 +277,13 @@ def train_corrector(
         foreach=False,
     )
     ema_decay = float(train_cfg.ema_decay)
+    total_trainable_numel = sum(p.numel() for p in params)
+    large_non_fsdp = fsdp_mod is None and total_trainable_numel > 500_000_000
     ema_state = (
-        {k: p.detach().float().clone() for k, p in named_params.items()}
+        {
+            k: (p.detach().to(device="cpu", dtype=torch.float32).clone() if large_non_fsdp else p.detach().float().clone())
+            for k, p in named_params.items()
+        }
         if (ema_decay > 0.0 and (fsdp_mod is not None or rank == 0))
         else None
     )
@@ -378,7 +383,9 @@ def train_corrector(
             decay = min(ema_decay, (1.0 + step) / (10.0 + step))
             with torch.no_grad():
                 for k, p in named_params.items():
-                    ema_state[k].mul_(decay).add_(p.detach().float(), alpha=1.0 - decay)
+                    ema_buf = ema_state[k]
+                    src = p.detach().to(device=ema_buf.device, dtype=torch.float32)
+                    ema_buf.mul_(decay).add_(src, alpha=1.0 - decay)
 
         # Average scalar loss across ranks for accurate rank-0 logging
         loss_tensor = torch.tensor([accum_loss], device=generator_adapter.device, dtype=torch.float32)
@@ -458,8 +465,12 @@ def train_corrector(
                     generator_adapter,
                     step,
                     config_payload or {},
-                    optimizer=optimizer,
-                    ema_state=ema_state,
+                    optimizer=None if large_non_fsdp else optimizer,
+                    ema_state=(
+                        {k: v.to(dtype=torch.bfloat16) for k, v in ema_state.items()}
+                        if (ema_state is not None and large_non_fsdp)
+                        else ema_state
+                    ),
                     trainer_state={"cursor": cursor, "epoch": epoch},
                     keep_checkpoints=train_cfg.keep_checkpoints,
                 )

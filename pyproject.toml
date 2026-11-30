@@ -24,8 +24,7 @@ dependencies = [
 ]
 
 [project.scripts]
-u15-target-correction = "qwen_latent_cot.u15_target_correction.cli:main"
-u15-benchmark = "qwen_latent_cot.benchmarks.cli:main"
+reflective-t2i = "scripts.run_reflective_t2i:main"
 
 [project.optional-dependencies]
 tracking = ["wandb==0.22.3", "protobuf>=3.19,<5"]

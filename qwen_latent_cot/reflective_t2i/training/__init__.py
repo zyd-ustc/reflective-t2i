@@ -1,20 +1,19 @@
-"""Model-agnostic training losses, SOAR self-rollout bridge, dataset, and loop."""
+"""Model-agnostic Window-Bounded Flow Bridge losses, re-anchored SOAR rollout, dataset, and loop."""
 
 from .losses import (
     LossConfig,
     ReflectiveCorrectionLoss,
-    clean_target_mse,
-    cosine_residual_loss,
-    delta_weighted_clean_mse,
+    delta_weighted_velocity_mse,
+    spatial_gradient_l1_loss,
 )
-from .rollout import RolloutConfig, build_training_batch_step
+from .rollout import BridgeStepSample, RolloutConfig, build_training_batch_step
 
 __all__ = [
+    "BridgeStepSample",
     "LossConfig",
     "ReflectiveCorrectionLoss",
     "RolloutConfig",
     "build_training_batch_step",
-    "clean_target_mse",
-    "cosine_residual_loss",
-    "delta_weighted_clean_mse",
+    "delta_weighted_velocity_mse",
+    "spatial_gradient_l1_loss",
 ]

@@ -1,8 +1,8 @@
-"""Model-agnostic ReflectiveT2IPipeline supporting all 5 causal experiment arms (A-E)."""
+"""Model-agnostic ReflectiveT2IPipeline supporting all 5 causal arms (A-E) and progressive escalation."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import time
 from typing import Literal
 
@@ -30,12 +30,13 @@ ExperimentArm = Literal[
 
 @dataclass
 class PipelineConfig:
-    read_progress: float = 0.36
-    stop_progress: float = 0.60
+    read_progress: float = 0.24
+    stop_progress: float = 0.52
     lookahead_steps: int = 4
     guidance_scale: float = 4.0
     cfg_interval: tuple[float, float] = (0.0, 0.80)
     max_corrections: int = 1
+    escalation_rewind_progress: float | None = None
     condition_mode: ConditionMode = "feedback_only"
     concise_imperative: bool = True
     transition: TransitionConfig = field(default_factory=TransitionConfig)
@@ -43,7 +44,17 @@ class PipelineConfig:
 
 
 class ReflectiveT2IPipeline:
-    """Unified Generate -> Preview -> Observe -> Reflect -> Correct -> Continue loop."""
+    """Unified Generate -> Preview -> Observe -> Reflect -> Correct -> Continue loop.
+
+    When ``escalation_rewind_progress`` is configured (the recommended default for
+    ``C_reflective``), correction uses action-label-free Progressive Reflective Escalation:
+      1. First attempt a minimal-perturbation forward bridge (``p0 -> p_stop`` + asymmetric
+         restart projection) to maximize background preservation.
+      2. Re-audit the rendered candidate with the same VLM Observer + ``ReflectionPolicy``.
+      3. Escalate from the saved ``z_{p0}`` to shallow manifold-preserving rewind
+         (``escalation_rewind_progress -> p_stop`` + asymmetric restart projection) ONLY if
+         the observer judges the forward candidate still unsatisfied.
+    """
 
     def __init__(
         self,
@@ -123,7 +134,7 @@ class ReflectiveT2IPipeline:
                 telemetry={"wall_seconds": round(time.perf_counter() - t_start, 4), "triggered": False},
             )
 
-        # Shared native prefix 0 -> p0 (caching native clean estimate at p0 for zero-cost conditional anchor)
+        # Shared native prefix 0 -> p0 (caching native clean estimate at p0)
         state, cached_clean = self.generator.sample_until(
             z_init,
             p0,
@@ -182,7 +193,128 @@ class ReflectiveT2IPipeline:
                 },
             )
 
-        # Arms C / D / E: Isochronic state correction loop (1..max_corrections rounds)
+        # Progressive Reflective Escalation (zero action tags) for Arm C when configured
+        use_escalation = (
+            arm == "C_reflective"
+            and cfg.escalation_rewind_progress is not None
+            and float(cfg.escalation_rewind_progress) < p0 - 1e-6
+        )
+        if use_escalation:
+            if self.observer is None:
+                raise ValueError("Arm C_reflective requires an ObserverBackend")
+            state_p0 = state.detach_clone()
+            preview = self.generator.lookahead_preview(
+                state_p0, orig_cond, null_cond, cfg.guidance_scale, steps=cfg.lookahead_steps
+            )
+            previews.append(preview)
+            decision = self.policy.reflect(self.observer, preview, prompt)
+            decisions.append(decision)
+
+            if decision.outcome != "edit" or not decision.instruction:
+                final_tensor = self.generator.continue_native(
+                    state_p0,
+                    orig_cond,
+                    null_cond,
+                    cfg.guidance_scale,
+                    cfg_interval=cfg.cfg_interval,
+                )
+                return PipelineResult(
+                    image=self.generator.decode_preview(final_tensor),
+                    final_tensor=final_tensor,
+                    preview_images=previews,
+                    decisions=decisions,
+                    transitions=transitions,
+                    arm=arm,
+                    telemetry={
+                        "wall_seconds": round(time.perf_counter() - t_start, 4),
+                        "triggered": False,
+                        "escalated": False,
+                        "num_corrections": 0,
+                    },
+                )
+
+            # Stage 1: minimal-perturbation forward bridge (p0 -> p_stop + restart projection)
+            fwd_transition = IsochronicTransitionV2(replace(cfg.transition, rewind_progress=None))
+            edit_cond = self._build_edit_condition(prompt, decision)
+            tr_fwd = fwd_transition.apply(
+                self.generator,
+                state_p0,
+                edit_cond,
+                orig_cond,
+                null_cond,
+                cached_native_clean=cached_clean,
+                generator=torch.Generator(device="cpu").manual_seed(int(seed) * 97),
+                native_guidance_scale=cfg.guidance_scale,
+                native_cfg_interval=cfg.cfg_interval,
+            )
+            transitions.append(tr_fwd)
+            fwd_tensor = self.generator.continue_native(
+                tr_fwd.state,
+                orig_cond,
+                null_cond,
+                cfg.guidance_scale,
+                cfg_interval=cfg.cfg_interval,
+            )
+            fwd_img = self.generator.decode_preview(fwd_tensor)
+            previews.append(fwd_img)
+
+            # Stage 2: closed-loop verification; escalate to shallow rewind ONLY if still unsatisfied
+            verify_decision = self.policy.reflect(self.observer, fwd_img, prompt)
+            decisions.append(verify_decision)
+            if verify_decision.outcome != "edit":
+                return PipelineResult(
+                    image=fwd_img,
+                    final_tensor=fwd_tensor,
+                    preview_images=previews,
+                    decisions=decisions,
+                    transitions=transitions,
+                    arm=arm,
+                    telemetry={
+                        "wall_seconds": round(time.perf_counter() - t_start, 4),
+                        "triggered": True,
+                        "escalated": False,
+                        "num_corrections": 1,
+                    },
+                )
+
+            rew_transition = IsochronicTransitionV2(
+                replace(cfg.transition, rewind_progress=float(cfg.escalation_rewind_progress))
+            )
+            tr_rew = rew_transition.apply(
+                self.generator,
+                state_p0,
+                edit_cond,
+                orig_cond,
+                null_cond,
+                cached_native_clean=cached_clean,
+                generator=torch.Generator(device="cpu").manual_seed(int(seed) * 97 + 1),
+                native_guidance_scale=cfg.guidance_scale,
+                native_cfg_interval=cfg.cfg_interval,
+            )
+            transitions.append(tr_rew)
+            final_tensor = self.generator.continue_native(
+                tr_rew.state,
+                orig_cond,
+                null_cond,
+                cfg.guidance_scale,
+                cfg_interval=cfg.cfg_interval,
+            )
+            return PipelineResult(
+                image=self.generator.decode_preview(final_tensor),
+                final_tensor=final_tensor,
+                preview_images=previews,
+                decisions=decisions,
+                transitions=transitions,
+                arm=arm,
+                telemetry={
+                    "wall_seconds": round(time.perf_counter() - t_start, 4),
+                    "triggered": True,
+                    "escalated": True,
+                    "num_corrections": 2,
+                },
+            )
+
+        # Standard single/multi-round loop (Arms C without escalation, D_oracle, E_shuffled)
         for round_idx in range(max(1, int(cfg.max_corrections))):
             if arm == "D_oracle_feedback":
                 if not oracle_instruction:
@@ -218,7 +350,7 @@ class ReflectiveT2IPipeline:
                 break
 
             edit_cond = self._build_edit_condition(prompt, decision)
-            tr_gen = torch.Generator(device=state.tensor.device).manual_seed(int(seed) * 97 + round_idx)
+            tr_gen = torch.Generator(device="cpu").manual_seed(int(seed) * 97 + round_idx)
             tr = self.transition.apply(
                 self.generator,
                 state,
@@ -227,10 +359,12 @@ class ReflectiveT2IPipeline:
                 null_cond,
                 cached_native_clean=cached_clean if round_idx == 0 else None,
                 generator=tr_gen,
+                native_guidance_scale=cfg.guidance_scale,
+                native_cfg_interval=cfg.cfg_interval,
             )
             transitions.append(tr)
             state = tr.state
-            cached_clean = None  # Subsequent round re-evaluates native anchor on updated state
+            cached_clean = None
             if arm in ("D_oracle_feedback", "E_shuffled_feedback"):
                 break
 
@@ -251,6 +385,7 @@ class ReflectiveT2IPipeline:
             telemetry={
                 "wall_seconds": round(time.perf_counter() - t_start, 4),
                 "triggered": len(transitions) > 0,
+                "escalated": False,
                 "num_corrections": len(transitions),
             },
         )

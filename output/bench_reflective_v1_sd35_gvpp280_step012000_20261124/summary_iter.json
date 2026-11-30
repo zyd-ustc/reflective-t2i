@@ -16,7 +16,8 @@
           "trig_pass": 12,
           "damage_rate": 0.0,
           "net_fixed": 0,
-          "mean_hf": 0.04613
+          "mean_hf": 0.04613,
+          "mean_sec": 8.51
         },
         "E_shuffled_feedback": {
           "acc": 0.4071,
@@ -28,7 +29,8 @@
           "trig_pass": 12,
           "damage_rate": 0.1667,
           "net_fixed": 3,
-          "mean_hf": 0.04782
+          "mean_hf": 0.04782,
+          "mean_sec": 19.56
         },
         "C_reflective": {
           "acc": 0.4321,
@@ -40,7 +42,8 @@
           "trig_pass": 12,
           "damage_rate": 0.0,
           "net_fixed": 10,
-          "mean_hf": 0.04664
+          "mean_hf": 0.04664,
+          "mean_sec": 19.56
         },
         "C_r1_imperative": {
           "acc": 0.4357,
@@ -52,7 +55,8 @@
           "trig_pass": 12,
           "damage_rate": 0.0,
           "net_fixed": 11,
-          "mean_hf": 0.04632
+          "mean_hf": 0.04632,
+          "mean_sec": 19.54
         },
         "C_r2_atomic": {
           "acc": 0.4464,
@@ -64,7 +68,8 @@
           "trig_pass": 12,
           "damage_rate": 0.0,
           "net_fixed": 14,
-          "mean_hf": 0.04658
+          "mean_hf": 0.04658,
+          "mean_sec": 25.59
         },
         "B_rewrite_resample": {
           "acc": 0.4643,
@@ -76,7 +81,8 @@
           "trig_pass": 12,
           "damage_rate": 0.3333,
           "net_fixed": 19,
-          "mean_hf": 0.04619
+          "mean_hf": 0.04619,
+          "mean_sec": 20.7
         }
       },
       "paired_delta": {

@@ -14,11 +14,16 @@ from PIL import Image
 from ..core.contracts import ObserverBackend
 
 
-def _pil_to_data_url(image: Image.Image, fmt: str = "PNG") -> str:
+def _pil_to_data_url(image: Image.Image, fmt: str = "JPEG", jpeg_quality: int = 92) -> str:
     buf = io.BytesIO()
-    image.convert("RGB").save(buf, format=fmt)
+    rgb = image.convert("RGB")
+    if fmt.upper() == "PNG":
+        rgb.save(buf, format="PNG")
+        mime = "image/png"
+    else:
+        rgb.save(buf, format="JPEG", quality=int(jpeg_quality))
+        mime = "image/jpeg"
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    mime = "image/png" if fmt.upper() == "PNG" else "image/jpeg"
     return f"data:{mime};base64,{b64}"
 
 
@@ -32,12 +37,16 @@ class OpenAIVLMObserver(ObserverBackend):
         *,
         api_key: str | None = None,
         timeout_seconds: float = 120.0,
+        image_format: str = "JPEG",
+        jpeg_quality: int = 92,
         extra_body: dict[str, Any] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key if api_key is not None else os.environ.get("VLM_API_KEY", "EMPTY")
         self.timeout_seconds = float(timeout_seconds)
+        self.image_format = str(image_format)
+        self.jpeg_quality = int(jpeg_quality)
         self.extra_body = dict(extra_body or {})
 
     def _post(self, payload: dict[str, Any]) -> str:
@@ -51,9 +60,9 @@ class OpenAIVLMObserver(ObserverBackend):
             data = json.loads(resp.read().decode("utf-8"))
         return str(data["choices"][0]["message"]["content"]).strip()
 
-    def query_image(
+    def query_images(
         self,
-        image: Image.Image,
+        images: list[Image.Image],
         prompt: str,
         *,
         system_prompt: str | None = None,
@@ -63,15 +72,19 @@ class OpenAIVLMObserver(ObserverBackend):
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.append(
+        content: list[dict[str, Any]] = [
             {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": _pil_to_data_url(image)}},
-                    {"type": "text", "text": prompt},
-                ],
+                "type": "image_url",
+                "image_url": {
+                    "url": _pil_to_data_url(
+                        img, fmt=self.image_format, jpeg_quality=self.jpeg_quality
+                    )
+                },
             }
-        )
+            for img in images
+        ]
+        content.append({"type": "text", "text": prompt})
+        messages.append({"role": "user", "content": content})
         return self._post(
             {
                 "model": self.model,
@@ -79,6 +92,23 @@ class OpenAIVLMObserver(ObserverBackend):
                 "max_tokens": int(max_new_tokens),
                 "temperature": float(temperature),
             }
+        )
+
+    def query_image(
+        self,
+        image: Image.Image,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        max_new_tokens: int = 384,
+        temperature: float = 0.0,
+    ) -> str:
+        return self.query_images(
+            [image],
+            prompt,
+            system_prompt=system_prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
         )
 
     def query_text(

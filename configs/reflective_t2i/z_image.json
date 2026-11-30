@@ -1,0 +1,77 @@
+{
+  "protocol": "reflective_t2i_v1",
+  "generator": {
+    "adapter": "z_image_s3dit",
+    "model_path": "/data/zyd_workspace/models/Z-Image",
+    "zimage_core_src": "/data/zyd_workspace/zimage-isochronic-correction/src",
+    "dtype": "bfloat16",
+    "width": 512,
+    "height": 512,
+    "num_inference_steps": 30,
+    "guidance_scale": 4.0,
+    "cfg_interval": [0.0, 0.80],
+    "scheduler": "native"
+  },
+  "observer": {
+    "backend": "openai_vlm",
+    "model_id": "Qwen/Qwen3-VL-8B-Instruct",
+    "temperature": 0.0,
+    "max_new_tokens": 384
+  },
+  "reflection": {
+    "mode": "single_pass_structured_audit",
+    "lookahead_steps": 4,
+    "read_progress": 0.24,
+    "stop_progress": 0.52,
+    "escalation_rewind_progress": 0.16,
+    "restart_progress": 0.26,
+    "restart_source": "native_tail",
+    "restart_adain_max_scale": 1.8,
+    "restart_target_std": [
+      0.5783, 0.9971, 0.5632, 0.4563,
+      0.4686, 0.4690, 0.8349, 0.6841,
+      0.5198, 0.7717, 0.5321, 0.6105,
+      0.7935, 0.7504, 0.6647, 0.7888
+    ],
+    "max_corrections": 1,
+    "confidence_threshold": 0.75
+  },
+  "corrector": {
+    "mode": "full_dit",
+    "rank": 32,
+    "layer_scope": "all",
+    "adapt_noise_refiner": false,
+    "target_suffixes": ["to_q", "to_k", "to_v", "to_out.0"],
+    "edit_cfg_scale": 1.0,
+    "trust_region_rho": 0.65,
+    "condition_mode": "feedback_only"
+  },
+  "training": {
+    "manifest_glob": "/data/zyd_workspace/isochronic_data_20261107/prod_1m_glm53_20261118/final_manifests/manifest_*.jsonl",
+    "pilot_pairs": null,
+    "lr": 5e-05,
+    "lr_final": 5e-06,
+    "warmup_steps": 200,
+    "ema_decay": 0.999,
+    "global_batch": 64,
+    "grad_accum": 4,
+    "epochs": 2,
+    "max_steps": 12000,
+    "save_every": 1000,
+    "keep_checkpoints": 4,
+    "tau_margin": 0.04,
+    "bridge_start_prob": 0.25,
+    "soar_rollout_prob": 0.20,
+    "soar_warmup_steps": 1500,
+    "soar_max_steps": 3,
+    "edit_prompt_dropout": 0.10,
+    "loss_mode": "vel_mse_plus_grad_l1",
+    "delta_weight_lambda": 1.0,
+    "delta_weight_max": 3.0,
+    "grad_l1_lambda": 0.25,
+    "rewind_min_progress": 0.16,
+    "rewind_prob": 0.75,
+    "rewind_non_move_prob": 0.10,
+    "move_oversample": 3
+  }
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 import json
 import math
@@ -27,6 +28,7 @@ class TrainConfig:
     warmup_steps: int = 200
     weight_decay: float = 0.0
     betas: tuple[float, float] = (0.9, 0.95)
+    ema_decay: float = 0.0
     gradient_clip: float = 1.0
     grad_accum: int = 1
     condition_mode: ConditionMode = "native_prompt_plus_feedback"
@@ -66,6 +68,18 @@ def cleanup_distributed() -> None:
     if dist.is_initialized():
         dist.barrier()
         dist.destroy_process_group()
+
+
+def _get_fsdp_module(generator_adapter):
+    mod = getattr(getattr(generator_adapter, "corrector", None), "module", None)
+    if mod is None:
+        return None
+    try:
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+        return mod if isinstance(mod, FSDP) else None
+    except Exception:
+        return None
 
 
 def _broadcast_trainable(params: list[torch.nn.Parameter]) -> None:
@@ -130,7 +144,7 @@ def training_step(
         if null_cond is None:
             null_cond = generator_adapter.encode_prompt(None)
 
-    state, progress, active_cond, sup_target, r_stats = build_training_batch_step(
+    batch = build_training_batch_step(
         generator_adapter,
         source_clean,
         target_clean,
@@ -140,14 +154,26 @@ def training_step(
         step=step,
         rng=rng,
         torch_generator=torch_generator,
+        semantic_task=sample.get("semantic_task", ""),
     )
 
-    predicted_clean = generator_adapter.predict_clean(state, progress, active_cond, use_corrector=True)
-    loss, l_stats = loss_fn(predicted_clean, sup_target, source_clean, valid)
+    predicted_v = generator_adapter.predict_v_clean(batch.state, batch.progress, batch.active_cond, use_corrector=True)
+    loss, l_stats = loss_fn(
+        predicted_v,
+        batch.v_target,
+        state=batch.state,
+        progress=batch.progress,
+        stop_progress=batch.stop_progress,
+        eps=batch.eps,
+        target_clean=batch.clean_target,
+        source_clean=source_clean,
+        valid=valid,
+        vel_loss_scale=batch.vel_loss_scale,
+    )
 
     metrics = {
         "loss": float(loss.detach().item()),
-        **r_stats,
+        **batch.stats,
         **l_stats,
         "uid": sample.get("uid", ""),
         "semantic_task": sample.get("semantic_task", ""),
@@ -162,6 +188,7 @@ def save_corrector_checkpoint(
     config_payload: dict[str, Any],
     *,
     optimizer: torch.optim.Optimizer | None = None,
+    ema_state: dict[str, torch.Tensor] | None = None,
     trainer_state: dict[str, Any] | None = None,
     keep_checkpoints: int = 0,
 ) -> Path:
@@ -171,6 +198,8 @@ def save_corrector_checkpoint(
     if generator_adapter.corrector is None:
         raise RuntimeError("GeneratorAdapter has no attached corrector to save")
     torch.save(generator_adapter.corrector.state_dict_trainable(), ckpt_dir / "corrector.pt")
+    if ema_state is not None:
+        torch.save({k: v.detach().cpu().clone() for k, v in ema_state.items()}, ckpt_dir / "corrector_ema.pt")
     if optimizer is not None:
         torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
     if trainer_state is not None:
@@ -196,10 +225,16 @@ def load_corrector_checkpoint(
     generator_adapter,
     *,
     optimizer: torch.optim.Optimizer | None = None,
+    ema_state: dict[str, torch.Tensor] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     cpath = Path(ckpt_dir)
     sd = torch.load(cpath / "corrector.pt", map_location="cpu", weights_only=True)
     generator_adapter.corrector.load_state_dict_trainable(sd, strict=True)
+    if ema_state is not None and (cpath / "corrector_ema.pt").exists():
+        ema_sd = torch.load(cpath / "corrector_ema.pt", map_location="cpu", weights_only=True)
+        for k, v in ema_sd.items():
+            if k in ema_state:
+                ema_state[k].copy_(v.to(device=ema_state[k].device, dtype=ema_state[k].dtype))
     if optimizer is not None and (cpath / "optimizer.pt").exists():
         opt_sd = torch.load(cpath / "optimizer.pt", map_location="cpu", weights_only=False)
         optimizer.load_state_dict(opt_sd)
@@ -220,6 +255,7 @@ def train_corrector(
     world_size: int = 1,
     resume_from: str | Path | None = None,
     config_payload: dict[str, Any] | None = None,
+    step_fn=training_step,
 ) -> dict[str, Any]:
     """Production single- or multi-node DDP training loop for any GeneratorAdapter."""
     if generator_adapter.corrector is None:
@@ -230,7 +266,9 @@ def train_corrector(
     if dist.is_initialized():
         dist.barrier()
 
-    params = list(generator_adapter.corrector.trainable_parameters().values())
+    fsdp_mod = _get_fsdp_module(generator_adapter)
+    named_params = generator_adapter.corrector.trainable_parameters()
+    params = list(named_params.values())
     optimizer = torch.optim.AdamW(
         params,
         lr=float(train_cfg.lr),
@@ -238,19 +276,33 @@ def train_corrector(
         weight_decay=float(train_cfg.weight_decay),
         foreach=False,
     )
+    ema_decay = float(train_cfg.ema_decay)
+    ema_state = (
+        {k: p.detach().float().clone() for k, p in named_params.items()}
+        if (ema_decay > 0.0 and (fsdp_mod is not None or rank == 0))
+        else None
+    )
 
     start_step = 0
     cursor = 0
     epoch = 0
     if resume_from:
-        start_step, tstate = load_corrector_checkpoint(resume_from, generator_adapter, optimizer=optimizer)
+        start_step, tstate = load_corrector_checkpoint(
+            resume_from, generator_adapter, optimizer=optimizer, ema_state=ema_state
+        )
         cursor = int(tstate.get("cursor", 0))
         epoch = int(tstate.get("epoch", 0))
-    _broadcast_trainable(params)
+    if fsdp_mod is None:
+        _broadcast_trainable(params)
 
     loss_fn = ReflectiveCorrectionLoss(train_cfg.loss)
     null_cond = generator_adapter.encode_prompt(None)
-    py_rng = random.Random(int(train_cfg.seed) + 100003 * (rank + 1) + start_step * 997)
+    # Under FSDP, all ranks must share branch/SOAR forward counts to prevent HCCL all-gather deadlock.
+    py_rng = (
+        random.Random(int(train_cfg.seed) + start_step * 997)
+        if fsdp_mod is not None
+        else random.Random(int(train_cfg.seed) + 100003 * (rank + 1) + start_step * 997)
+    )
     t_gen = torch.Generator(device=generator_adapter.device).manual_seed(int(train_cfg.seed) + rank + start_step)
 
     n_rows = len(dataset)
@@ -271,13 +323,14 @@ def train_corrector(
 
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
-        accum_wclean = 0.0
-        accum_cos = 0.0
+        accum_vel = 0.0
+        accum_grad = 0.0
+        accum_gratio = 0.0
         accum_soar = 0
         accum_drop = 0
         last_metrics: dict[str, Any] = {}
 
-        for _ in range(grad_accum):
+        for micro_idx in range(grad_accum):
             if cursor >= len(order):
                 epoch += 1
                 epoch_rng = random.Random(int(train_cfg.seed) * 7 + epoch + rank * 13)
@@ -286,31 +339,46 @@ def train_corrector(
             sample = dataset[order[cursor]]
             cursor += 1
 
-            loss, metrics = training_step(
-                generator_adapter,
-                sample,
-                loss_fn,
-                train_cfg,
-                step=step,
-                null_cond=null_cond,
-                rng=py_rng,
-                torch_generator=t_gen,
+            sync_ctx = (
+                fsdp_mod.no_sync()
+                if (fsdp_mod is not None and micro_idx + 1 < grad_accum)
+                else contextlib.nullcontext()
             )
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss at rank={rank} step={step}: {metrics}")
-            (loss / float(grad_accum)).backward()
+            with sync_ctx:
+                loss, metrics = step_fn(
+                    generator_adapter,
+                    sample,
+                    loss_fn,
+                    train_cfg,
+                    step=step,
+                    null_cond=null_cond,
+                    rng=py_rng,
+                    torch_generator=t_gen,
+                )
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite loss at rank={rank} step={step}: {metrics}")
+                (loss / float(grad_accum)).backward()
             accum_loss += float(loss.detach().item()) / float(grad_accum)
-            accum_wclean += float(metrics.get("loss_wclean", metrics.get("loss_clean", 0.0))) / float(grad_accum)
-            accum_cos += float(metrics.get("loss_cos", 0.0)) / float(grad_accum)
+            accum_vel += float(metrics.get("loss_vel", 0.0)) / float(grad_accum)
+            accum_grad += float(metrics.get("loss_grad", 0.0)) / float(grad_accum)
+            accum_gratio += float(metrics.get("pred_grad_ratio", 1.0)) / float(grad_accum)
             accum_soar += int(metrics.get("soar_used", 0))
             accum_drop += int(metrics.get("prompt_dropped", 0))
             last_metrics = metrics
 
-        _sync_gradients(params)
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(params, float(train_cfg.gradient_clip)))
+        if fsdp_mod is not None:
+            grad_norm = float(fsdp_mod.clip_grad_norm_(float(train_cfg.gradient_clip)))
+        else:
+            _sync_gradients(params)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(params, float(train_cfg.gradient_clip)))
         if not math.isfinite(grad_norm):
             raise RuntimeError(f"Non-finite grad_norm at rank={rank} step={step}")
         optimizer.step()
+        if ema_state is not None:
+            decay = min(ema_decay, (1.0 + step) / (10.0 + step))
+            with torch.no_grad():
+                for k, p in named_params.items():
+                    ema_state[k].mul_(decay).add_(p.detach().float(), alpha=1.0 - decay)
 
         # Average scalar loss across ranks for accurate rank-0 logging
         loss_tensor = torch.tensor([accum_loss], device=generator_adapter.device, dtype=torch.float32)
@@ -327,9 +395,9 @@ def train_corrector(
                 "epoch": epoch,
                 "lr": lr,
                 "loss": round(mean_loss, 6),
-                "loss_wclean": round(accum_wclean, 6),
-                "loss_cos": round(accum_cos, 6),
-                "delta_cos": round(float(last_metrics.get("delta_cos", 0.0)), 4),
+                "loss_vel": round(accum_vel, 6),
+                "loss_grad": round(accum_grad, 6),
+                "pred_grad_ratio": round(accum_gratio, 4),
                 "edit_weight_ratio": round(float(last_metrics.get("edit_weight_ratio", 1.0)), 3),
                 "soar_frac": round(accum_soar / float(grad_accum), 3),
                 "drop_frac": round(accum_drop / float(grad_accum), 3),
@@ -343,17 +411,55 @@ def train_corrector(
             if step == 1 or step % max(1, int(train_cfg.log_every)) == 0 or step == int(max_steps):
                 print(
                     f"[step {step:05d}/{int(max_steps):05d}] loss={mean_loss:.5f} "
-                    f"(wclean={accum_wclean:.5f} cos={accum_cos:.4f}) "
+                    f"(vel={accum_vel:.5f} grad={accum_grad:.5f} gRatio={accum_gratio:.3f}) "
                     f"gnorm={grad_norm:.3f} lr={lr:.2e} {row['samples_per_sec']:.1f} smp/s",
                     flush=True,
                 )
-            if step % int(train_cfg.save_every) == 0 or step == int(max_steps):
+
+        if step % int(train_cfg.save_every) == 0 or step == int(max_steps):
+            if fsdp_mod is not None:
+                raw_sd = generator_adapter.corrector.state_dict_trainable()
+                ema_sd = None
+                if ema_state is not None:
+                    with torch.no_grad():
+                        orig = {k: p.detach().clone() for k, p in named_params.items()}
+                        for k, p in named_params.items():
+                            p.data.copy_(ema_state[k].to(device=p.device, dtype=p.dtype))
+                    ema_sd = generator_adapter.corrector.state_dict_trainable()
+                    with torch.no_grad():
+                        for k, p in named_params.items():
+                            p.data.copy_(orig[k])
+                    del orig
+                if rank == 0:
+                    ckpt_dir = out / f"step_{step:06d}"
+                    ckpt_dir.mkdir(parents=True, exist_ok=True)
+                    torch.save(raw_sd, ckpt_dir / "corrector.pt")
+                    if ema_sd is not None:
+                        torch.save(ema_sd, ckpt_dir / "corrector_ema.pt")
+                    (ckpt_dir / "trainer_state.json").write_text(
+                        json.dumps({"cursor": cursor, "epoch": epoch}, indent=2) + "\n", encoding="utf-8"
+                    )
+                    (ckpt_dir / "manifest.json").write_text(
+                        json.dumps({"protocol": "reflective_t2i_v1", "step": int(step), "config": config_payload or {}}, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    if int(train_cfg.keep_checkpoints) > 0:
+                        existing = sorted(
+                            [d for d in out.iterdir() if d.is_dir() and d.name.startswith("step_")],
+                            key=lambda p: p.name,
+                        )
+                        for old in existing[: max(0, len(existing) - int(train_cfg.keep_checkpoints))]:
+                            shutil.rmtree(old, ignore_errors=True)
+                del raw_sd, ema_sd
+                dist.barrier()
+            elif rank == 0:
                 save_corrector_checkpoint(
                     out,
                     generator_adapter,
                     step,
                     config_payload or {},
                     optimizer=optimizer,
+                    ema_state=ema_state,
                     trainer_state={"cursor": cursor, "epoch": epoch},
                     keep_checkpoints=train_cfg.keep_checkpoints,
                 )

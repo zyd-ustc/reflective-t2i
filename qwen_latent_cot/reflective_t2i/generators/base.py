@@ -75,6 +75,18 @@ class GeneratorAdapter(ABC):
     ) -> torch.Tensor:
         """Predict clean data/latent x_0 from noisy state z at progress p."""
 
+    def predict_v_clean(
+        self,
+        z: torch.Tensor,
+        p: float | torch.Tensor,
+        cond: ConditionBundle,
+        *,
+        use_corrector: bool = False,
+    ) -> torch.Tensor:
+        """Predict flow velocity v_to_clean = dz_p / dp = x_0 - eps_scaled at progress p."""
+        x_clean = self.predict_clean(z, p, cond, use_corrector=use_corrector)
+        return self.geometry.from_clean_to_v_clean(z, p, x_clean)
+
     def encode_edit_condition(
         self,
         *,

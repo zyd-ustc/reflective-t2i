@@ -9,6 +9,7 @@ __pycache__/
 venv/
 outputs/
 artifacts/
+gallery/
 tmp/
 k64_gallery/
 *.safetensors

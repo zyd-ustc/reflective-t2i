@@ -113,6 +113,7 @@ class ReflectiveEditPairDataset(Dataset):
         max_records: int | None = None,
         seed: int = 31,
         verify_files: bool = False,
+        move_oversample: int = 1,
         path_remaps: Sequence[tuple[str, str]] = DEFAULT_PATH_REMAPS,
     ) -> None:
         self.width = int(width)
@@ -179,6 +180,10 @@ class ReflectiveEditPairDataset(Dataset):
                             "semantic_task": str(action_tag),
                         }
                     )
+
+        if move_oversample > 1:
+            moves = [row for row in rows if row["semantic_task"].strip().lower() in {"move", "spatial_move", "spatial"}]
+            rows.extend(moves * (move_oversample - 1))
 
         if max_records is not None and len(rows) > int(max_records):
             rng = random.Random(int(seed))

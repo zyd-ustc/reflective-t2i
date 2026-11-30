@@ -55,8 +55,9 @@ class LinearFlowGeometry:
         dtype: torch.dtype = torch.float32,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        eps = torch.randn(shape, device=device, dtype=torch.float32, generator=generator)
-        return (eps * float(self.noise_scale)).to(dtype=dtype)
+        gen_device = generator.device if generator is not None else device
+        eps = torch.randn(shape, device=gen_device, dtype=torch.float32, generator=generator)
+        return (eps * float(self.noise_scale)).to(device=device, dtype=dtype)
 
     def interpolate(
         self,
@@ -178,6 +179,56 @@ class LinearFlowGeometry:
         eps_est = self.extract_eps_anchor(z_curr, p_curr, x_pred)
         sin_term = math.sin(max(0.0, min(1.0, float(eta))) * math.pi * 0.5)
         return self.compose_state(x_pred, eps_est, p_next, eta=sin_term, generator=generator)
+
+    def manifold_preserving_rewind(
+        self,
+        z_p0: torch.Tensor,
+        p0: float,
+        p_rewind: float,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Rewind z_{p0} back to p_rewind < p0 while preserving exact native marginal variance."""
+        p0_f, pre_f = float(p0), float(p_rewind)
+        if not 0.0 < pre_f < p0_f < 1.0:
+            raise ValueError(f"Expected 0 < p_rewind ({pre_f}) < p0 ({p0_f}) < 1")
+        alpha = pre_f / p0_f
+        old_noise = alpha * (1.0 - p0_f)
+        beta = math.sqrt(max(0.0, (1.0 - pre_f) ** 2 - old_noise ** 2))
+        xi = self.sample_noise(
+            tuple(z_p0.shape),
+            device=z_p0.device,
+            dtype=torch.float32,
+            generator=generator,
+        )
+        return alpha * z_p0.float() + beta * xi
+
+    @staticmethod
+    def calibrate_channel_std(
+        x: torch.Tensor,
+        target_std: torch.Tensor | list[float] | tuple[float, ...],
+        *,
+        min_scale: float = 1.0,
+        max_scale: float = 1.8,
+        eps: float = 1e-6,
+    ) -> tuple[torch.Tensor, float]:
+        """Upward-only per-channel spatial variance calibration against a native channel-std prior."""
+        xf = x.float()
+        if xf.ndim < 3:
+            raise ValueError(f"Expected tensor with spatial dims (ndim >= 3), got shape {tuple(xf.shape)}")
+        ref = torch.as_tensor(target_std, device=xf.device, dtype=torch.float32)
+        if ref.ndim == 0:
+            ref = ref.view(1, 1, *([1] * (xf.ndim - 2)))
+        elif ref.ndim == 1:
+            if ref.numel() != xf.shape[1]:
+                raise ValueError(f"target_std length ({ref.numel()}) != channel count ({xf.shape[1]})")
+            ref = ref.view(1, -1, *([1] * (xf.ndim - 2)))
+        spatial_dims = tuple(range(2, xf.ndim))
+        mu = xf.mean(dim=spatial_dims, keepdim=True)
+        std = xf.std(dim=spatial_dims, keepdim=True)
+        ratio = float((std / ref.clamp_min(eps)).mean().item())
+        scale = (ref / (std + eps)).clamp(min=float(min_scale), max=float(max_scale))
+        return ((xf - mu) * scale + mu).to(dtype=x.dtype), ratio
 
     @staticmethod
     def trust_region_clip(

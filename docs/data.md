@@ -1,27 +1,34 @@
-# 训练数据与评测数据（`isochronic_manifold_v1`）
+# Training and Evaluation Data
 
-训练仅消费成对的源图 `source_image`、目标图 `target_image` 与简短编辑指令 `edit_instruction`（无需 `tail_condition`、无需区域框、无需教师位移缓存）。读取、跨 split 家族隔离与无放回遍历由 `qwen_latent_cot/u15_target_correction/data.py` 实现。
+Reflective T2I trains lightweight state correctors using only paired editing triples `(source_image, target_image, edit_instruction)`—requiring no bounding boxes, no pixel masks, and no precomputed teacher trajectories.
 
-## 现有训练数据资产总览
+## 1. Training Corpus (`400k` Semantically Balanced Dataset)
 
-| 清单 | 路径 | 总记录数 | Train / Val / Test | 用途与特点 |
-|---|---|---:|---|---|
-| **400k 语义均衡主力集（6 类任务 + 新图合成）** | `isochronic_data_20261107/prod_1m_glm53_20261118/final_manifests/manifest_*.jsonl` | `400,098` | `384,004 / 8,022 / 8,072` | 流 A 64 卡 `Qwen-Image-2.1` 计数/空间合成 (`7,721`) + 流 B `GLM-5.3-flash` 6 类任务覆盖清洗 (`392,377`) |
-| **全量底层编辑池（UniMoE 9 库过滤版）** | `isochronic_data_20261107/unimoe_edit/L_edit_final.jsonl` | `14,942,500` | `14,882,904 / 29,788 / 29,808` | 9 个公开编辑集经字段校验与宽高比几何校验后全量池，`shared_field_of_view_v2` |
-| **四类均衡精选集（129k）** | `isochronic_data_20261107/semantic_denoising_20261117/pairs_129k_qwen.jsonl` | `129,000` | `128,000 / 1,000 / 0` | `add / remove / move / attr` 各 `32,000` train + `250` val，严格 `0` 跨 split 源图家族重叠 |
-| **反向核验计数/空间试产集** | `isochronic_data_20261107/count_spatial_20261115/` | 单卡试产批次 | `96 / 2 / 2`（按家族） | 由 `qwen_latent_cot/count_spatial` 从正确 T2I 图反向破损并经 `GLM-5.3-flash` 双图核验 |
+All three backbones (`SenseNova-U1.5-8B-MoT`, `Z-Image Base 6B`, `SD3.5-Large 8B`) are trained on the same 400k semantically balanced corpus:
 
-## 家族隔离与画布几何协议（`shared_field_of_view_v2`）
+| Split | Records | Manifest Location |
+|---|---:|---|
+| Train | `384,004` | `/data/zyd_workspace/isochronic_data_20261107/prod_1m_glm53_20261118/final_manifests/manifest_*.jsonl` |
+| Validation | `8,022` | Same manifest glob (`split == "val"`) |
+| Test | `8,072` | Same manifest glob (`split == "test"`) |
+| **Total** | **`400,098`** | Sharded for 64-NPU DDP without replacement |
 
-1. **按源图家族划分，杜绝跨 split 泄漏**：`LinearManifest` 强制校验 `source_family` 与 `prompt_family` 不得跨越 `train / val / test`。
-2. **共享视野矩形与有效区域掩码**：源图和目标图等比缩放到同一 `512 × 512` 画布矩形（宽图 `height = width / ratio`，窄图 `width = height * ratio`），非有效区域填黑且 `valid = 0`，`clean_target_mse` 严格只在 `valid == 1` 像素上求均值。
-3. **无放回打乱遍历与预分片**：大规模清单通过 `scripts/shard_manifest.py` 切分为 `shards64/shard_0000x.jsonl`，每个 epoch 打乱遍历全部训练记录一次。
+### Composition and Curation
+- **6-Task Semantic Coverage (`392,377` pairs)**: Balanced across object addition (`add`), object removal (`remove`), attribute/color/material modification (`attr`), spatial repositioning (`move`), counting, and local compositional edits, curated and verified via `GLM-5.3-flash`.
+- **Synthetic Counting & Spatial Pairs (`7,721` pairs)**: Targeted counting and spatial relation pairs generated on 64 NPUs with `Qwen-Image-2.1` and verified via dual-image consistency checks.
 
-## 数据准备与清洗工具链
+### Leakage Prevention and Canvas Geometry
+1. **Strict Source-Family Split Isolation**: Partitioning enforces zero overlap of `source_family` and `prompt_family` across `train`, `val`, and `test`.
+2. **Aspect-Preserving Shared Canvas (`shared_field_of_view_v2`)**: Source and target images are verified to share matching aspect ratios and uniformly scaled into a `512 × 512` shared field-of-view rectangle (padded regions marked `valid = 0`). Training losses are evaluated exclusively over `valid == 1` spatial regions.
+3. **Training Data Pipeline (`qwen_latent_cot/reflective_t2i/training/dataset.py`)**: `ReflectiveEditPairDataset` streams sharded JSONL manifests with per-epoch shuffle without replacement, `move_oversample`, and `feedback_only` conditioning (`Edit request: <instruction>`).
 
-- `scripts/build_unimoe_edit_manifest.py`：原始编辑池字段规范化与家族划分
-- `scripts/verify_manifest_geometry.py` + `scripts/filter_manifest_by_rejections.py`：并行校验并剔除源/目标宽高比不一致样本
-- `scripts/shard_manifest.py`：按 rank 轮转预切分片并生成 `shards.json`
-- `scripts/build_1m_dataset_glm.py` + `scripts/launch_editor_fleet64.py`：4 节点 64 卡 `Qwen-Image-2.1` 并发合成 + 多进程 `GLM-5.3-flash` 语义任务覆盖清洗联合构建器
-- `scripts/curate_edit_pool_glm.py`：存量编辑池 6 类任务均衡抽样与 `GLM-5.3-flash` 核验工具
-- `scripts/count_spatial_edits.py`（`qwen_latent_cot/count_spatial/`）：从已验证 T2I 图反向合成并核验计数与空间编辑对
+## 2. Evaluation Benchmarks (`4,033` Frozen Prompts)
+
+All models are evaluated on four frozen compositional text-to-image benchmarks with deterministic seeds and an independent `Qwen3-VL-8B-Instruct` judge:
+
+| Benchmark | Prompts | Categories / Structure | Primary Metrics | Frozen Manifest |
+|---|---:|---|---|---|
+| **GenEval2** | `800` | Multi-atom compositional prompts (`atoms_1`..`atoms_5+`) with native VQA lists | Exact Acc (all-QA pass), Atomic QA Acc | `/data/zyd_workspace/bagel-LatentCoT/code/anchor-search-20261104/data/geneval2_800.jsonl` |
+| **GenEval++** | `280` | 7 hard multi-constraint categories (`color_attr`, `counting`, `color_count_attr`, `color_spatial_attr`, `multi_object_count_attr`, `size_spatial_attr`, `spatial_count_attr`) | Exact Acc (checklist pass) | `/data/zyd_workspace/isochronic_data_20261107/benchmark_assets/frozen/outputs/0_eval62326_qwen27b_sixbench_20261019/foundation_v1/inputs/score_manifests/geneval_pp.jsonl` |
+| **GenEval** | `553` | 6 standard categories (`single_object`, `two_object`, `counting`, `colors`, `position`, `color_attr`) | 6-Category Macro Acc, Micro Acc (include AND / exclude OR-fail clause logic) | `/data/zyd_workspace/isochronic_data_20261107/benchmark_assets/frozen/outputs/0_eval62326_qwen27b_sixbench_20261019/foundation_v1/inputs/score_manifests/geneval.jsonl` |
+| **T2I-CompBench++** | `2,400` | 8 compositional categories (`color`, `shape`, `texture`, `2d_spatial`, `3d_spatial`, `non_spatial`, `numeracy`, `complex`) | Category Macro Acc, Micro Acc (checklist pass) | `/data/zyd_workspace/isochronic_data_20261107/benchmark_assets/frozen/outputs/0_eval62326_qwen27b_sixbench_20261019/foundation_v1/inputs/score_manifests/t2i_compbench_pp.jsonl` |

@@ -1,11 +1,4 @@
-"""Zero-bbox training losses for reflective state correction.
-
-Combines:
-  1. Self-emergent Delta-Weighted Clean MSE: upweights pixels/latents where ||T - S||_2
-     is large (e.g., 3%-8% small added/counted entities) without any bbox annotations.
-  2. CorrFlow-style Cosine Residual Direction Loss: 1 - cos(x_hat - S, T - S) with the
-     zero-init `has_direction` guard preventing 1/eps gradient explosion on step 1.
-"""
+"""Task-agnostic Window-Bridge Velocity MSE + Noise-Free Spatial Gradient L1 loss."""
 
 from __future__ import annotations
 
@@ -26,40 +19,27 @@ def _align_valid_mask(valid: torch.Tensor | None, ref: torch.Tensor) -> torch.Te
     return mask.clamp(0.0, 1.0)
 
 
-def clean_target_mse(
-    predicted_clean: torch.Tensor,
-    target_clean: torch.Tensor,
-    valid: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Standard valid-region clean MSE (legacy baseline parity)."""
-    mask = _align_valid_mask(valid, predicted_clean)
-    sq = (predicted_clean.float() - target_clean.float()).square().mean(dim=1, keepdim=True)
-    per_sample = (sq * mask).sum(dim=(1, 2, 3)) / mask.sum(dim=(1, 2, 3)).clamp_min(1.0)
-    return per_sample.mean()
-
-
-def delta_weighted_clean_mse(
-    predicted_clean: torch.Tensor,
+def delta_weighted_velocity_mse(
+    predicted_v: torch.Tensor,
+    target_v: torch.Tensor,
     target_clean: torch.Tensor,
     source_clean: torch.Tensor,
     valid: torch.Tensor | None = None,
     *,
-    delta_lambda: float = 4.0,
-    max_weight: float = 8.0,
+    delta_lambda: float = 1.0,
+    max_weight: float = 3.0,
     eps: float = 1e-4,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Zero-bbox spatially weighted clean MSE driven by self-emergent ||T - S||_2."""
-    mask = _align_valid_mask(valid, predicted_clean)
+    """Spatially weighted velocity MSE driven purely by continuous ||T - S||_2 (task-agnostic, mask-free)."""
+    mask = _align_valid_mask(valid, predicted_v)
     with torch.no_grad():
         delta_mag = (target_clean.float() - source_clean.float()).square().mean(dim=1, keepdim=True).sqrt()
         mean_delta = (delta_mag * mask).sum(dim=(1, 2, 3), keepdim=True) / mask.sum(dim=(1, 2, 3), keepdim=True).clamp_min(1.0)
-        # If sample is an identity/source_dropout sample (T == S), mean_delta ~ 0 -> weight stays 1.0
         has_edit = (mean_delta > eps).to(dtype=delta_mag.dtype)
         rel_mag = (delta_mag / (mean_delta + eps)).clamp(0.0, float(max_weight))
-        spatial_weight = 1.0 + float(delta_lambda) * has_edit * rel_mag
-        eff_weight = spatial_weight * mask
+        eff_weight = (1.0 + float(delta_lambda) * has_edit * rel_mag) * mask
 
-    sq = (predicted_clean.float() - target_clean.float()).square().mean(dim=1, keepdim=True)
+    sq = (predicted_v.float() - target_v.float()).square().mean(dim=1, keepdim=True)
     per_sample = (sq * eff_weight).sum(dim=(1, 2, 3)) / eff_weight.sum(dim=(1, 2, 3)).clamp_min(1.0)
     loss = per_sample.mean()
     with torch.no_grad():
@@ -67,74 +47,92 @@ def delta_weighted_clean_mse(
     return loss, {"edit_weight_ratio": w_ratio}
 
 
-def cosine_residual_loss(
-    predicted_clean: torch.Tensor,
+def spatial_gradient_l1_loss(
+    implied_clean: torch.Tensor,
     target_clean: torch.Tensor,
-    source_clean: torch.Tensor,
     valid: torch.Tensor | None = None,
-    *,
-    eps: float = 1e-6,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """CorrFlow-inspired cosine direction loss on edit delta (x_hat - S) vs (T - S)."""
-    mask = _align_valid_mask(valid, predicted_clean).sqrt()
-    pred_delta = ((predicted_clean.float() - source_clean.float()) * mask).flatten(1)
-    true_delta = ((target_clean.float() - source_clean.float()) * mask).flatten(1)
+    """L1 first-order spatial gradient matching on noise-free implied clean target.
 
-    pred_norm = torch.linalg.vector_norm(pred_delta, dim=1)
-    true_norm = torch.linalg.vector_norm(true_delta, dim=1)
+    Directly penalizes MMSE low-pass blur, variance collapse, ghosting double-edges, and
+    row/column striping anisotropy uniformly across all edit types.
+    """
+    mask = _align_valid_mask(valid, implied_clean)
+    pred = implied_clean.float()
+    tar = target_clean.float()
 
-    # Guard against undefined cos(0, r) at step 1 or on identity-dropout rows (T == S)
-    has_direction = (pred_norm > eps) & (true_norm > eps)
-    safe_denom = (pred_norm * true_norm).clamp_min(eps)
-    cos = torch.einsum("bd,bd->b", pred_delta, true_delta) / safe_denom
-    direction_term = torch.where(has_direction, 1.0 - cos, torch.zeros_like(cos))
-    active = has_direction.float().sum().clamp_min(1.0)
-    loss = direction_term.sum() / active
+    dx_pred = pred[..., :, 1:] - pred[..., :, :-1]
+    dx_true = tar[..., :, 1:] - tar[..., :, :-1]
+    mx = mask[..., :, 1:] * mask[..., :, :-1]
+
+    dy_pred = pred[..., 1:, :] - pred[..., :-1, :]
+    dy_true = tar[..., 1:, :] - tar[..., :-1, :]
+    my = mask[..., 1:, :] * mask[..., :-1, :]
+
+    lx = ((dx_pred - dx_true).abs().mean(dim=1, keepdim=True) * mx).sum(dim=(1, 2, 3)) / mx.sum(dim=(1, 2, 3)).clamp_min(1.0)
+    ly = ((dy_pred - dy_true).abs().mean(dim=1, keepdim=True) * my).sum(dim=(1, 2, 3)) / my.sum(dim=(1, 2, 3)).clamp_min(1.0)
+    loss = 0.5 * (lx + ly).mean()
+
     with torch.no_grad():
-        mean_cos = float((torch.where(has_direction, cos, torch.zeros_like(cos)).sum() / active).item())
-        active_frac = float(has_direction.float().mean().item())
-    return loss, {"delta_cos": mean_cos, "cos_active_frac": active_frac}
+        pred_g = 0.5 * (
+            (dx_pred.abs().mean(dim=1, keepdim=True) * mx).sum() / mx.sum().clamp_min(1.0)
+            + (dy_pred.abs().mean(dim=1, keepdim=True) * my).sum() / my.sum().clamp_min(1.0)
+        )
+        true_g = 0.5 * (
+            (dx_true.abs().mean(dim=1, keepdim=True) * mx).sum() / mx.sum().clamp_min(1.0)
+            + (dy_true.abs().mean(dim=1, keepdim=True) * my).sum() / my.sum().clamp_min(1.0)
+        )
+        grad_ratio = float((pred_g / true_g.clamp_min(1e-6)).item())
+    return loss, {"loss_grad": float(loss.detach().item()), "pred_grad_ratio": grad_ratio}
 
 
 @dataclass
 class LossConfig:
-    mode: str = "delta_weighted_clean_mse_plus_cosine"
+    mode: str = "vel_mse_plus_grad_l1"
     delta_weight_lambda: float = 1.0
     delta_weight_max: float = 3.0
-    cosine_lambda: float = 0.02
+    grad_l1_lambda: float = 0.25
 
 
 class ReflectiveCorrectionLoss:
-    """Configurable loss combining delta-weighted clean MSE and cosine edit-direction loss."""
+    """Unified task-agnostic window-bridge loss: delta-weighted velocity MSE + spatial-gradient L1."""
 
     def __init__(self, config: LossConfig | None = None):
         self.config = config or LossConfig()
 
     def __call__(
         self,
-        predicted_clean: torch.Tensor,
+        predicted_v: torch.Tensor,
+        target_v: torch.Tensor,
+        *,
+        state: torch.Tensor,
+        progress: float,
+        stop_progress: float,
+        eps: torch.Tensor,
         target_clean: torch.Tensor,
         source_clean: torch.Tensor,
         valid: torch.Tensor | None = None,
+        vel_loss_scale: float = 1.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        mode = self.config.mode
-        if mode == "clean_target_mse":
-            loss = clean_target_mse(predicted_clean, target_clean, valid)
-            return loss, {"loss_clean": float(loss.detach().item())}
-
-        w_loss, w_stats = delta_weighted_clean_mse(
-            predicted_clean,
+        scale_f = float(vel_loss_scale)
+        vel_loss, v_stats = delta_weighted_velocity_mse(
+            predicted_v * scale_f,
+            target_v * scale_f,
             target_clean,
             source_clean,
             valid,
             delta_lambda=self.config.delta_weight_lambda,
             max_weight=self.config.delta_weight_max,
         )
-        metrics = {"loss_wclean": float(w_loss.detach().item()), **w_stats}
-        if mode == "delta_weighted_clean_mse" or self.config.cosine_lambda <= 0.0:
-            return w_loss, metrics
+        metrics: dict[str, float] = {"loss_vel": float(vel_loss.detach().item()), **v_stats}
+        if self.config.mode == "vel_mse" or float(self.config.grad_l1_lambda) <= 0.0:
+            return vel_loss, metrics
 
-        c_loss, c_stats = cosine_residual_loss(predicted_clean, target_clean, source_clean, valid)
-        total = w_loss + float(self.config.cosine_lambda) * c_loss
-        metrics.update({"loss_cos": float(c_loss.detach().item()), **c_stats})
+        # Exact noise-free implied clean target at window exit:
+        # b_stop_pred = state + (p_stop - tau) * v_pred = p_stop * T_implied + (1 - p_stop) * eps
+        b_stop_pred = state.float() + (float(stop_progress) - float(progress)) * predicted_v.float()
+        implied_clean = (b_stop_pred - (1.0 - float(stop_progress)) * eps.float()) / float(stop_progress)
+        g_loss, g_stats = spatial_gradient_l1_loss(implied_clean, target_clean, valid)
+        total = vel_loss + float(self.config.grad_l1_lambda) * g_loss
+        metrics.update(g_stats)
         return total, metrics

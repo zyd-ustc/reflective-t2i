@@ -91,7 +91,7 @@ class SwitchableLoRALinear(nn.Module):
 
 
 def resolve_layer_indices(num_layers: int, scope: str | Sequence[int]) -> set[int]:
-    """Resolve ``'all'``, ``'middle_third'``, ``'upper_half'``, or explicit index list."""
+    """Resolve ``'all'``, ``'interior'``, ``'middle_third'``, ``'upper_half'``, or explicit index list."""
     if num_layers <= 0:
         return set()
     if not isinstance(scope, str):
@@ -99,6 +99,9 @@ def resolve_layer_indices(num_layers: int, scope: str | Sequence[int]) -> set[in
     key = scope.strip().lower()
     if key == "all":
         return set(range(num_layers))
+    if key == "interior":
+        margin = max(1, num_layers // 10) if num_layers >= 4 else 0
+        return set(range(margin, max(margin + 1, num_layers - margin)))
     if key == "middle_third":
         lo = num_layers // 3
         hi = max(lo + 1, (2 * num_layers + 2) // 3)

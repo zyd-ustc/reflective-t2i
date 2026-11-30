@@ -203,6 +203,11 @@ class _DummySD3Block(nn.Module):
         for k, v in self.attn.__dict__.items():
             setattr(attn_mod, k, v)
         self.attn = attn_mod
+        ff_img = nn.Module()
+        ff0 = nn.Module()
+        ff0.proj = nn.Linear(dim, dim)
+        ff_img.net = nn.ModuleList([ff0, nn.Identity(), nn.Linear(dim, dim)])
+        self.ff = ff_img
         ff_ctx = nn.Module()
         ff_ctx.net = nn.ModuleList([nn.Linear(dim, dim)])
         self.ff_context = ff_ctx
@@ -257,45 +262,93 @@ def test_sd35_adapter_wraps_only_image_stream_and_splits_clip_t5_conditions():
 
 
 # ---------------------------------------------------------------------------
-# 3. Zero-bbox Delta-Weighted + Cosine Residual Loss
+# 3. Window-Bounded Flow Bridge & Velocity + Spatial-Gradient L1 Loss
 # ---------------------------------------------------------------------------
 
 
-def test_delta_weighted_and_cosine_loss_safety_and_small_object_focus():
-    source = torch.zeros((2, 4, 16, 16))
+def test_window_bridge_exact_endpoints_background_identity_and_reanchor():
+    gen = _StubFlowGenerator()
+    source = torch.zeros((2, 4, 2, 2))
     target = source.clone()
-    # Small 4x4 added object (only 6.25% of canvas)
-    target[:, :, 2:6, 2:6] = 2.0
+    target[:, :, 0, 0] = 2.0  # Localized edit; remaining 3 spatial cells stay unchanged (T == S)
+    edit_cond = gen.encode_prompt("Edit request: add object")
+    null_cond = gen.encode_prompt(None)
 
-    loss_fn = ReflectiveCorrectionLoss(LossConfig(delta_weight_lambda=4.0, delta_weight_max=8.0, cosine_lambda=0.1))
+    # 1. Exact linear bridge invariants: noise coeff == (1 - tau), endpoint lands on b_{p_stop},
+    #    and unchanged cells satisfy v_target == S - eps identically.
+    cfg = RolloutConfig(
+        read_progress=0.32,
+        train_max_progress=0.56,
+        bridge_start_prob=0.0,
+        soar_rollout_prob=0.0,
+        edit_prompt_dropout=0.0,
+    )
+    batch = build_training_batch_step(gen, source, target, edit_cond, null_cond, cfg, rng=random.Random(7))
+    b_stop = gen.geometry.interpolate(target, batch.eps, 0.56)
+    reconstructed_end = batch.state + (batch.stop_progress - batch.progress) * batch.v_target
+    assert torch.allclose(reconstructed_end, b_stop, atol=1e-5)
+    # Unchanged background cells have exact native velocity S - eps
+    assert torch.allclose(batch.v_target[:, :, 1, 1], source[:, :, 1, 1] - batch.eps[:, :, 1, 1], atol=1e-5)
 
-    # Case A: Step-1 zero-init (pred == source -> pred_delta == 0) must stay finite with clean grads
-    pred_zero = source.clone().requires_grad_(True)
-    loss_zero, stats_zero = loss_fn(pred_zero, target, source)
-    assert torch.isfinite(loss_zero)
-    loss_zero.backward()
-    assert torch.isfinite(pred_zero.grad).all()
-    assert stats_zero["cos_active_frac"] == 0.0
+    # 2. Exact implied clean target recovers T noise-free when predicted_v == v_target
+    loss_fn = ReflectiveCorrectionLoss(LossConfig(delta_weight_lambda=1.0, delta_weight_max=3.0, grad_l1_lambda=0.25))
+    perfect_v = batch.v_target.clone().requires_grad_(True)
+    loss_zero, stats_zero = loss_fn(
+        perfect_v,
+        batch.v_target,
+        state=batch.state,
+        progress=batch.progress,
+        stop_progress=batch.stop_progress,
+        eps=batch.eps,
+        target_clean=batch.clean_target,
+        source_clean=source,
+    )
+    assert float(loss_zero.item()) == pytest.approx(0.0, abs=1e-5)
+    assert stats_zero["pred_grad_ratio"] == pytest.approx(1.0, abs=1e-4)
 
-    # Case B: Small-object region receives strictly higher gradient magnitude than background
-    pred = (source + 0.1 * torch.randn_like(source)).detach().requires_grad_(True)
-    loss, stats = loss_fn(pred, target, source)
-    loss.backward()
-    obj_grad = pred.grad[:, :, 2:6, 2:6].abs().mean().item()
-    bg_grad = pred.grad[:, :, 8:16, 8:16].abs().mean().item()
-    assert obj_grad > 5.0 * bg_grad
-    assert stats["edit_weight_ratio"] > 1.0
+    # 3. Noisy/blurred prediction produces finite loss and strictly higher grad on edited region
+    blurred_v = (batch.v_target * 0.5).detach().requires_grad_(True)
+    loss_blur, stats_blur = loss_fn(
+        blurred_v,
+        batch.v_target,
+        state=batch.state,
+        progress=batch.progress,
+        stop_progress=batch.stop_progress,
+        eps=batch.eps,
+        target_clean=batch.clean_target,
+        source_clean=source,
+    )
+    assert torch.isfinite(loss_blur)
+    assert stats_blur["loss_grad"] > 0.0
+    loss_blur.backward()
+    assert torch.isfinite(blurred_v.grad).all()
+    assert blurred_v.grad[:, :, 0, 0].abs().mean() > blurred_v.grad[:, :, 1, 1].abs().mean()
 
-    # Case C: Identity-dropout sample (target == source) stays finite
-    pred_id = (source + 0.05).detach().requires_grad_(True)
-    loss_id, _ = loss_fn(pred_id, source, source)
-    assert torch.isfinite(loss_id)
-    loss_id.backward()
-    assert torch.isfinite(pred_id.grad).all()
+    # 4. Multi-step SOAR re-anchor velocity lands strictly on b_{p_stop} and cancels 1/(p_stop - tau)
+    cfg_soar = RolloutConfig(
+        read_progress=0.32,
+        train_max_progress=0.56,
+        soar_rollout_prob=1.0,
+        soar_warmup_steps=0,
+        soar_max_steps=3,
+        edit_prompt_dropout=0.0,
+    )
+    batch_soar = build_training_batch_step(gen, source, target, edit_cond, null_cond, cfg_soar, step=10, rng=random.Random(11))
+    assert batch_soar.stats["branch"] == "soar_reanchor"
+    b_stop_soar = gen.geometry.interpolate(target, batch_soar.eps, 0.56)
+    assert torch.allclose(
+        batch_soar.state + (batch_soar.stop_progress - batch_soar.progress) * batch_soar.v_target,
+        b_stop_soar,
+        atol=1e-5,
+    )
+    probe_v = torch.zeros_like(batch_soar.v_target)
+    lhs = batch_soar.vel_loss_scale * (probe_v - batch_soar.v_target)
+    rhs = (batch_soar.state + (batch_soar.stop_progress - batch_soar.progress) * probe_v - b_stop_soar) / (0.56 - 0.32)
+    assert torch.allclose(lhs, rhs, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
-# 4. ReflectionPolicy: JSON parsing, confidence gate, bidirectional add/remove recheck
+# 4. ReflectionPolicy: Task-agnostic single-pass JSON audit + confidence gate
 # ---------------------------------------------------------------------------
 
 
@@ -310,35 +363,12 @@ class _ScriptedObserver(ObserverBackend):
         return resp
 
 
-def test_reflection_policy_bidirectional_add_and_remove_gates():
+def test_reflection_policy_task_agnostic_single_pass_gating():
     img = Image.new("RGB", (32, 32), (128, 128, 128))
     policy = ReflectionPolicy(ReflectionPolicyConfig(confidence_threshold=0.75))
 
-    # 1. False `remove` intercepted by focused_remove_recheck (preview actually has 5, not 6!)
-    obs_false_rm = _ScriptedObserver(
-        [
-            json.dumps(
-                {
-                    "observed_objects": [{"name": "hotdog", "count": 6}],
-                    "missing_or_wrong": ["too many hotdogs"],
-                    "match": False,
-                    "action": "remove",
-                    "instruction": "Remove 1 hotdog so that it contains exactly 5 hotdogs instead of the current 6, filling the vacated areas naturally; keep everything else unchanged.",
-                    "target_rewrite": "Five hotdogs on a tray",
-                    "coarse_region_hint": "right side",
-                    "confidence": 0.90,
-                }
-            ),
-            json.dumps({"instances": ["1", "2", "3", "4", "5"], "count": 5, "uncertain": False}),
-        ]
-    )
-    dec = policy.reflect(obs_false_rm, img, "a photo of five hotdogs")
-    assert dec.outcome == "gated_noop"
-    assert dec.gated_by == "focused_remove_recheck"
-    assert obs_false_rm.calls == 2
-
-    # 2. True `add` passes focused_add_recheck when recheck confirms missing count
-    obs_true_add = _ScriptedObserver(
+    # 1. High-confidence edit passes in a single VLM call regardless of action type
+    obs_edit = _ScriptedObserver(
         [
             "<think>checking</think>\n```json\n"
             + json.dumps(
@@ -347,22 +377,21 @@ def test_reflection_policy_bidirectional_add_and_remove_gates():
                     "missing_or_wrong": ["missing 1 bee"],
                     "match": False,
                     "action": "add",
-                    "instruction": "Add 1 bee so that it contains exactly 2 bees instead of the current 1, placing the new ones in the open grass on the right; keep everything else unchanged.",
+                    "instruction": "Add 1 bee on the open grass on the right; keep everything else unchanged.",
                     "target_rewrite": "Two bees on grass",
                     "coarse_region_hint": "open grass on the right",
                     "confidence": 0.88,
                 }
             )
-            + "\n```",
-            json.dumps({"instances": ["left bee"], "count": 1, "uncertain": False}),
+            + "\n```"
         ]
     )
-    dec2 = policy.reflect(obs_true_add, img, "a photo of two bees")
-    assert dec2.outcome == "edit"
-    assert dec2.action == "add"
-    assert dec2.coarse_region_hint == "open grass on the right"
+    dec = policy.reflect(obs_edit, img, "a photo of two bees")
+    assert dec.outcome == "edit"
+    assert dec.action == "add"
+    assert obs_edit.calls == 1
 
-    # 3. Low confidence triggers gated_noop without spending a 2nd VLM call
+    # 2. Low confidence triggers gated_noop in 1 call
     obs_low_conf = _ScriptedObserver(
         [
             json.dumps(
@@ -375,10 +404,16 @@ def test_reflection_policy_bidirectional_add_and_remove_gates():
             )
         ]
     )
-    dec3 = policy.reflect(obs_low_conf, img, "a photo of a blue cup")
-    assert dec3.outcome == "gated_noop"
-    assert dec3.gated_by == "low_confidence"
+    dec2 = policy.reflect(obs_low_conf, img, "a photo of a blue cup")
+    assert dec2.outcome == "gated_noop"
+    assert dec2.gated_by == "low_confidence"
     assert obs_low_conf.calls == 1
+
+    # 3. Satisfied response exits cleanly
+    obs_ok = _ScriptedObserver([json.dumps({"match": True, "action": "none", "instruction": "", "confidence": 0.95})])
+    dec3 = policy.reflect(obs_ok, img, "a photo of a blue cup")
+    assert dec3.outcome == "satisfied"
+    assert obs_ok.calls == 1
 
 
 # ---------------------------------------------------------------------------
@@ -453,13 +488,12 @@ def test_end_to_end_pipeline_all_five_arms_and_soar_training_step():
                     "observed_objects": [{"name": "apple", "count": 1}],
                     "match": False,
                     "action": "add",
-                    "instruction": "Add 1 red apple so that it contains exactly 2 red apples instead of the current 1; keep everything else unchanged.",
+                    "instruction": "Add 1 red apple on the right; keep everything else unchanged.",
                     "target_rewrite": "Two red apples on a table",
                     "coarse_region_hint": "on the right",
                     "confidence": 0.95,
                 }
             ),
-            json.dumps({"instances": ["left apple"], "count": 1, "uncertain": False}),
         ]
     )
     pipe = ReflectiveT2IPipeline(
@@ -472,8 +506,7 @@ def test_end_to_end_pipeline_all_five_arms_and_soar_training_step():
             transition=TransitionConfig(
                 read_progress=0.36,
                 stop_progress=0.60,
-                anchor_mode="conditional_native",
-                edit_cfg_scale=1.4,
+                edit_cfg_scale=1.0,
                 trust_region_rho=0.65,
             ),
         ),
@@ -491,14 +524,14 @@ def test_end_to_end_pipeline_all_five_arms_and_soar_training_step():
     pipe.observer = obs_c
     res_c = pipe.run("a photo of two red apples", seed=42, arm="C_reflective")
     assert res_c.telemetry["triggered"]
-    assert res_c.transitions[0].telemetry["anchor_mode"] == "conditional_native"
-    assert res_c.transitions[0].telemetry["anchor_nfe"] == 0  # Reused cached prefix clean estimate!
+    assert res_c.transitions[0].telemetry["transition"] == "window_bridge"
+    assert res_c.transitions[0].state.progress == pytest.approx(0.60)
 
     res_d = pipe.run("a photo of two red apples", seed=42, arm="D_oracle_feedback", oracle_instruction="Add 1 red apple.")
     res_e = pipe.run("a photo of two red apples", seed=42, arm="E_shuffled_feedback", shuffled_instruction="Change sky to green.")
     assert not torch.allclose(res_d.final_tensor, res_e.final_tensor)
 
-    # Verify SOAR self-rollout + S-anchored dropout + backward pass updates ONLY LoRA params
+    # Verify SOAR re-anchor rollout + S-anchored dropout + backward pass updates ONLY LoRA params
     base_snapshot = {
         n: p.detach().clone()
         for n, p in gen.layers.named_parameters()
@@ -515,20 +548,18 @@ def test_end_to_end_pipeline_all_five_arms_and_soar_training_step():
         "semantic_task": "count",
     }
     loss_fn = ReflectiveCorrectionLoss(LossConfig())
-    # Force SOAR rollout branch
     t_cfg_soar = TrainConfig(
-        rollout=RolloutConfig(soar_rollout_prob=1.0, edit_prompt_dropout=0.0),
+        rollout=RolloutConfig(soar_rollout_prob=1.0, soar_warmup_steps=0, edit_prompt_dropout=0.0),
     )
-    loss_soar, metrics_soar = training_step(gen, sample, loss_fn, t_cfg_soar, rng=random.Random(1))
+    loss_soar, metrics_soar = training_step(gen, sample, loss_fn, t_cfg_soar, step=10, rng=random.Random(1))
     assert metrics_soar["soar_used"] == 1
     assert torch.isfinite(loss_soar)
     loss_soar.backward()
 
-    # Force S-anchored identity dropout branch
     t_cfg_drop = TrainConfig(
-        rollout=RolloutConfig(edit_prompt_dropout=1.0, dropout_target="source_identity"),
+        rollout=RolloutConfig(edit_prompt_dropout=1.0),
     )
-    _, metrics_drop = training_step(gen, sample, loss_fn, t_cfg_drop, rng=random.Random(2))
+    _, metrics_drop = training_step(gen, sample, loss_fn, t_cfg_drop, step=10, rng=random.Random(2))
     assert metrics_drop["branch"] == "dropout_identity"
     assert metrics_drop["prompt_dropped"] == 1
 
@@ -539,30 +570,530 @@ def test_end_to_end_pipeline_all_five_arms_and_soar_training_step():
             assert torch.equal(p.detach(), base_snapshot[n])
 
 
-def test_compile_concise_imperative_strips_endpoints_and_compound_clauses():
+def test_compile_concise_imperative_uniform_trimming():
     from qwen_latent_cot.reflective_t2i.core import compile_concise_imperative
 
-    compound_add = (
-        "Add 1 backpack so that it contains exactly 7 backpacks instead of the current 6, "
-        "placing the new one at the bottom of the left column; keep everything else unchanged. "
-        "Add 2 rabbits so that it contains exactly 4 rabbits instead of the current 2."
-    )
-    assert compile_concise_imperative(compound_add, action="add") == "Add 1 backpack at the bottom of the left column."
+    compound = "Add 1 backpack on the left; keep everything else unchanged. Add 2 rabbits on the right."
+    assert compile_concise_imperative(compound) == "Add 1 backpack on the left."
+    assert compile_concise_imperative("Change the red cup to blue; keep everything else unchanged.") == "Change the red cup to blue."
 
-    verbose_remove = (
-        "Remove 1 red chair so that it contains exactly 5 red chairs instead of the current 6, "
-        "filling the vacated areas naturally; keep everything else unchanged."
-    )
-    assert compile_concise_imperative(verbose_remove, action="remove") == "Remove 1 red chair."
 
-    verbose_attr = "Add a sparkling effect to the pig; keep everything else unchanged."
-    assert compile_concise_imperative(verbose_attr, action="attr") == "Add a sparkling effect to the pig."
+def test_reflection_policy_compact_schema_preserves_gating_and_fields():
+    policy = ReflectionPolicy(ReflectionPolicyConfig(compact_schema=True))
+    obs = _ScriptedObserver(
+        [
+            json.dumps(
+                {
+                    "counts": {"apple": 2},
+                    "match": False,
+                    "action": "add",
+                    "instruction": "Add 1 apple on the right",
+                    "hint": "open space on the right",
+                    "conf": 0.92,
+                }
+            ),
+        ]
+    )
+    dec = policy.reflect(obs, Image.new("RGB", (16, 16)), "A photo of three apples")
+    assert dec.outcome == "edit"
+    assert dec.action == "add"
+    assert dec.coarse_region_hint == "open space on the right"
+    assert dec.confidence == pytest.approx(0.92)
+    assert obs.calls == 1
 
-    add_with_hint = (
-        "Add one sparkling monkey so that it contains exactly three monkeys instead of the current two; "
-        "keep everything else unchanged."
+
+def test_sd35_interior_scope_ff_text_kv_and_ema_checkpoint(tmp_path):
+    from qwen_latent_cot.reflective_t2i.training.train import train_corrector
+
+    # 1. Verify interior scope drops fragile outer 10% blocks
+    assert resolve_layer_indices(38, "interior") == set(range(3, 35))
+    assert resolve_layer_indices(30, "interior") == set(range(3, 27))
+    assert resolve_layer_indices(6, "interior") == {1, 2, 3, 4}
+
+    # 2. Verify SD35Config with include_ff + include_text_kv + custom alpha
+    class _DummyPipe:
+        vae_scale_factor = 8
+
+        def __init__(self):
+            self.transformer = _DummySD3Transformer()
+            self.vae = nn.Conv2d(3, 4, 1)
+            self.vae.config = SimpleNamespace(shift_factor=0.0, scaling_factor=1.0)
+            self.scheduler = SimpleNamespace(
+                config=SimpleNamespace(num_train_timesteps=1000),
+                sigmas=torch.linspace(1.0, 0.0, 5),
+                set_timesteps=lambda n, device=None: None,
+            )
+
+    adapter = SD35Adapter(
+        _DummyPipe(),
+        SD35Config(
+            width=64,
+            height=64,
+            lora_rank=4,
+            lora_alpha=2.0,
+            layer_scope="interior",
+            include_ff=True,
+            include_text_kv=True,
+        ),
     )
-    assert (
-        compile_concise_imperative(add_with_hint, action="add", coarse_region_hint="open space on the left")
-        == "Add 1 sparkling monkey in the open space on the left."
+    wrapped = adapter.corrector.wrapped
+    # 4 interior blocks * (4 image attn + 2 image ff + 2 text kv) = 32 modules
+    assert len(wrapped) == 32
+    assert all(not n.startswith(("transformer_blocks.0.", "transformer_blocks.5.")) for n in wrapped)
+    assert any("ff.net.0.proj" in n for n in wrapped)
+    assert any("add_k_proj" in n for n in wrapped)
+    assert all("add_q_proj" not in n and "to_add_out" not in n and "ff_context" not in n for n in wrapped)
+    assert all(mod.scalings["corrector"] == pytest.approx(0.5) for mod in wrapped.values())
+
+    # 3. Verify EMA shadow weights are saved alongside raw corrector.pt and differ after updates
+    gen = _StubFlowGenerator()
+    sample = {
+        "uid": "ema_1",
+        "source_rgb": torch.zeros(3, 4, 4),
+        "target_rgb": torch.ones(3, 4, 4),
+        "valid": torch.ones(1, 4, 4),
+        "edit_instruction": "Add 1 red apple.",
+        "original_prompt": "One red apple.",
+        "target_caption": "Two red apples.",
+        "semantic_task": "count",
+    }
+    train_corrector(
+        gen,
+        [sample, sample, sample],
+        TrainConfig(lr=1e-2, warmup_steps=0, ema_decay=0.9, save_every=2, log_every=10),
+        output_dir=tmp_path,
+        max_steps=2,
     )
+    ckpt = tmp_path / "step_000002"
+    assert (ckpt / "corrector.pt").exists()
+    assert (ckpt / "corrector_ema.pt").exists()
+    raw_sd = torch.load(ckpt / "corrector.pt", map_location="cpu", weights_only=True)
+    ema_sd = torch.load(ckpt / "corrector_ema.pt", map_location="cpu", weights_only=True)
+    assert set(raw_sd.keys()) == set(ema_sd.keys())
+    assert any(not torch.allclose(raw_sd[k], ema_sd[k]) for k in raw_sd)
+
+
+def test_sd35_full_dit_corrector_base_isolation_and_roundtrip():
+    from qwen_latent_cot.reflective_t2i.editors import FullDiTCorrector
+
+    class _DummyPipe:
+        vae_scale_factor = 8
+
+        def __init__(self):
+            self.transformer = _DummySD3Transformer()
+            self.vae = nn.Conv2d(3, 4, 1)
+            self.vae.config = SimpleNamespace(shift_factor=0.0, scaling_factor=1.0)
+            self.scheduler = SimpleNamespace(
+                config=SimpleNamespace(num_train_timesteps=1000),
+                sigmas=torch.linspace(1.0, 0.0, 5),
+                set_timesteps=lambda n, device=None: None,
+            )
+
+    # Training mode: unfreezes full transformer directly without duplicate copy
+    train_adapter = SD35Adapter(_DummyPipe(), SD35Config(width=64, height=64, corrector_mode="full_dit", keep_base_copy=False))
+    assert isinstance(train_adapter.corrector, FullDiTCorrector)
+    assert train_adapter.corrector.base_module is None
+    assert len(train_adapter.corrector.trainable_parameters()) == len(list(train_adapter.transformer.parameters()))
+    sd = train_adapter.corrector.state_dict_trainable()
+    assert next(iter(sd.values())).dtype == torch.bfloat16
+
+    # Inference mode: keeps frozen base copy isolated from fine-tuned corrector copy
+    inf_adapter = SD35Adapter(_DummyPipe(), SD35Config(width=64, height=64, corrector_mode="full_dit", keep_base_copy=True))
+    assert inf_adapter.corrector.base_module is inf_adapter.transformer
+    assert inf_adapter.corrector.module is not inf_adapter.transformer
+    inf_adapter.corrector.set_active(False)
+    assert inf_adapter.corrector.active_module is inf_adapter.transformer
+    inf_adapter.corrector.set_active(True)
+    assert inf_adapter.corrector.active_module is inf_adapter.corrector.module
+    inf_adapter.corrector.load_state_dict_trainable(sd, strict=True)
+
+
+def test_zimage_full_dit_corrector_base_isolation_and_roundtrip():
+    from qwen_latent_cot.reflective_t2i.editors import FullDiTCorrector
+    from qwen_latent_cot.reflective_t2i.generators.diffusers.z_image import ZImageAdapter, ZImageConfig
+
+    class _DummyZImageTransformer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.in_channels = 4
+            self.all_patch_size = (2,)
+            self.layers = nn.ModuleList([_DummySingleStreamBlock(8) for _ in range(3)])
+
+        def forward(self, x_list, t, cap_list):
+            return ([torch.zeros_like(x) for x in x_list], {})
+
+    dummy_core = {
+        "BASE_IMAGE_SEQ_LEN": 256,
+        "BASE_SHIFT": 0.5,
+        "MAX_IMAGE_SEQ_LEN": 4096,
+        "MAX_SHIFT": 1.15,
+        "SEQ_MULTI_OF": 32,
+        "decode_latents": lambda vae, x: x,
+        "encode_latents": lambda vae, x: x,
+        "load_zimage_components": None,
+    }
+    dummy_vae = nn.Conv2d(3, 4, 1)
+    dummy_te = nn.Linear(8, 8)
+    dummy_sched = SimpleNamespace(config=SimpleNamespace(use_dynamic_shifting=False, shift=6.0))
+
+    # Training mode: full-DiT unfreezes transformer directly without duplicate copy or LoRA hook
+    train_adapter = ZImageAdapter(
+        _DummyZImageTransformer(),
+        dummy_vae,
+        dummy_te,
+        None,
+        dummy_sched,
+        ZImageConfig(width=64, height=64, corrector_mode="full_dit", keep_base_copy=False),
+        core_helpers=dummy_core,
+    )
+    assert isinstance(train_adapter.corrector, FullDiTCorrector)
+    assert train_adapter.corrector.base_module is None
+    assert train_adapter._hook_handle is None
+    assert len(train_adapter.corrector.trainable_parameters()) == len(list(train_adapter.transformer.parameters()))
+    sd = train_adapter.corrector.state_dict_trainable()
+    assert next(iter(sd.values())).dtype == torch.bfloat16
+
+    # Inference mode: keeps frozen native base isolated from fine-tuned corrector copy
+    inf_adapter = ZImageAdapter(
+        _DummyZImageTransformer(),
+        dummy_vae,
+        dummy_te,
+        None,
+        dummy_sched,
+        ZImageConfig(width=64, height=64, corrector_mode="full_dit", keep_base_copy=True),
+        core_helpers=dummy_core,
+    )
+    assert inf_adapter.corrector.base_module is inf_adapter.transformer
+    assert inf_adapter.corrector.module is not inf_adapter.transformer
+    assert inf_adapter._hook_handle is None
+    inf_adapter.corrector.set_active(False)
+    assert inf_adapter.corrector.active_module is inf_adapter.transformer
+    inf_adapter.corrector.set_active(True)
+    assert inf_adapter.corrector.active_module is inf_adapter.corrector.module
+    inf_adapter.corrector.load_state_dict_trainable(sd, strict=True)
+
+
+def test_rewind_matches_state_and_marginal_noise_scale():
+    from qwen_latent_cot.reflective_t2i.training.rollout import manifold_preserving_rewind_noise
+
+    src, eps, xi = torch.randn(3, 1, 2, 3, 4)
+    refreshed, alpha, beta = manifold_preserving_rewind_noise(eps, xi, .24, .16)
+    actual = alpha * (.24 * src + .76 * eps) + beta * xi
+    torch.testing.assert_close(actual, .16 * src + .84 * refreshed)
+    assert (alpha * .76) ** 2 + beta ** 2 == pytest.approx(.84 ** 2)
+
+
+def test_rewound_bridge_endpoint_and_rank_forward_count():
+    geom = LinearFlowGeometry()
+    src, tar = torch.randn(2, 1, 2, 3, 4)
+    cfg = RolloutConfig(read_progress=.24, train_max_progress=.52, rewind_min_progress=.16,
+                        rewind_prob=1, soar_rollout_prob=1, soar_warmup_steps=0, edit_prompt_dropout=0)
+    calls = []
+
+    def predict(z, p, cond, **kwargs):
+        calls.append(p)
+        return torch.zeros_like(z)
+
+    adapter = SimpleNamespace(geometry=geom, predict_v_clean=predict)
+    counts = []
+    for action in ('move', 'attr'):
+        calls.clear()
+        batch = build_training_batch_step(adapter, src, tar, None, None, cfg, rng=random.Random(2), semantic_task=action)
+        endpoint = geom.interpolate(tar, batch.eps, .52)
+        torch.testing.assert_close(batch.state + (.52-batch.progress)*batch.v_target, endpoint)
+        assert batch.stats['rewound'] == int(action == 'move')
+        assert batch.vel_loss_scale == pytest.approx((.52-batch.progress)/(.52-calls[0]))
+        counts.append(len(calls))
+    assert counts[0] == counts[1] > 0
+
+
+def test_move_oversample_only_duplicates_moves(tmp_path):
+    from qwen_latent_cot.reflective_t2i.training.dataset import ReflectiveEditPairDataset
+
+    path = tmp_path / 'pairs.jsonl'
+    path.write_text(''.join(json.dumps({'uid': a, 'task': a, 'source_image': 's.png', 'target_image': 't.png', 'instruction': 'Change this'}) + '\n' for a in ('move', 'attr')))
+    ds = ReflectiveEditPairDataset(str(path), width=16, height=16, move_oversample=3)
+    assert [r['uid'] for r in ds.rows].count('move') == 3
+    assert [r['uid'] for r in ds.rows].count('attr') == 1
+
+
+def test_progressive_reflective_escalation_stays_fwd_or_escalates_to_rewind():
+    gen = _StubFlowGenerator()
+    with torch.no_grad():
+        for name, p in gen.corrector.trainable_parameters().items():
+            if ".lora_b." in name:
+                p.fill_(0.1)
+
+    tcfg = TransitionConfig(
+        read_progress=0.24,
+        stop_progress=0.52,
+        restart_progress=0.26,
+        restart_source="native_tail",
+        restart_target_std=(1.0, 1.0, 1.0, 1.0),
+        restart_adain_max_scale=1.8,
+        edit_cfg_scale=1.0,
+    )
+    pcfg = PipelineConfig(
+        read_progress=0.24,
+        stop_progress=0.52,
+        lookahead_steps=3,
+        guidance_scale=4.0,
+        escalation_rewind_progress=0.16,
+        transition=tcfg,
+    )
+
+    edit_json = json.dumps(
+        {
+            "match": False,
+            "action": "move",
+            "instruction": "Move the cow to the right of the laptop.",
+            "target_rewrite": "A laptop to the left of a cow.",
+            "confidence": 0.92,
+        }
+    )
+    sat_json = json.dumps({"match": True, "action": "none", "instruction": "", "confidence": 0.95})
+
+    # Case 1: Forward edit passes observer verification -> no rewind escalation
+    obs_pass = _ScriptedObserver([edit_json, sat_json])
+    res_pass = ReflectiveT2IPipeline(gen, obs_pass, pcfg).run("a laptop left of a cow", seed=42, arm="C_reflective")
+    assert obs_pass.calls == 2
+    assert res_pass.telemetry["triggered"] is True
+    assert res_pass.telemetry["escalated"] is False
+    assert res_pass.telemetry["num_corrections"] == 1
+    assert len(res_pass.transitions) == 1
+    assert res_pass.transitions[0].telemetry["rewound"] is False
+    assert res_pass.transitions[0].telemetry["start_progress"] == pytest.approx(0.24)
+    assert res_pass.transitions[0].telemetry["output_progress"] == pytest.approx(0.26)
+
+    # Case 2: Forward edit still unsatisfied -> escalates from z_{p0} to shallow rewind 0.16
+    obs_esc = _ScriptedObserver([edit_json, edit_json])
+    res_esc = ReflectiveT2IPipeline(gen, obs_esc, pcfg).run("a laptop left of a cow", seed=42, arm="C_reflective")
+    assert obs_esc.calls == 2
+    assert res_esc.telemetry["triggered"] is True
+    assert res_esc.telemetry["escalated"] is True
+    assert res_esc.telemetry["num_corrections"] == 2
+    assert len(res_esc.transitions) == 2
+    assert res_esc.transitions[0].telemetry["rewound"] is False
+    assert res_esc.transitions[1].telemetry["rewound"] is True
+    assert res_esc.transitions[1].telemetry["start_progress"] == pytest.approx(0.16)
+    assert res_esc.transitions[1].telemetry["output_progress"] == pytest.approx(0.26)
+    assert not torch.allclose(res_pass.final_tensor, res_esc.final_tensor)
+
+
+def test_u15_gen_corrector_lora_and_full_dit_und_isolation():
+    from qwen_latent_cot.reflective_t2i.generators.u15 import U15Adapter, U15Config, U15GenCorrector
+
+    class _DummyU15Attn(nn.Module):
+        def __init__(self, d=8):
+            super().__init__()
+            self.q_proj = nn.Linear(d, d)  # UND projection (must stay frozen)
+            self.q_proj_mot_gen = nn.Linear(d, d)
+            self.k_proj_mot_gen = nn.Linear(d, d)
+            self.v_proj_mot_gen = nn.Linear(d, d)
+            self.o_proj_mot_gen = nn.Linear(d, d)
+
+    class _DummyU15Mlp(nn.Module):
+        def __init__(self, d=8):
+            super().__init__()
+            self.gate_proj = nn.Linear(d, d)
+            self.up_proj = nn.Linear(d, d)
+            self.down_proj = nn.Linear(d, d)
+
+    class _DummyU15Layer(nn.Module):
+        def __init__(self, d=8):
+            super().__init__()
+            self.self_attn = _DummyU15Attn(d)
+            self.mlp_mot_gen = _DummyU15Mlp(d)
+
+        def forward(self, hidden, **_kwargs):
+            a = self.self_attn
+            m = self.mlp_mot_gen
+            h = a.o_proj_mot_gen(a.q_proj_mot_gen(hidden) + a.k_proj_mot_gen(hidden) + a.v_proj_mot_gen(hidden))
+            return hidden + 0.1 * m.down_proj(m.gate_proj(h) + m.up_proj(h))
+
+    class _DummyU15Model(nn.Module):
+        def __init__(self, d=8):
+            super().__init__()
+            self.config = SimpleNamespace(t_eps=0.05)
+            self.patch_size = 2
+            self.downsample_ratio = 1
+            self.noise_scale = 1.0
+            self.noise_scale_mode = "fixed"
+            self.noise_scale_max_value = 4.0
+            self.add_noise_scale_embedding = False
+            self.use_pixel_head = True
+            self.use_deep_fm_head = False
+            self.language_model = nn.Module()
+            self.language_model.model = nn.Module()
+            self.language_model.model.layers = nn.ModuleList([_DummyU15Layer(d) for _ in range(2)])
+            self.language_model.model.norm_mot_gen = nn.LayerNorm(d)
+            emb = nn.Module()
+            emb.patch_embedding = nn.Linear(d, d)
+            vis = nn.Module()
+            vis.embeddings = emb
+            self.fm_modules = nn.ModuleDict(
+                {
+                    "vision_model_mot_gen": vis,
+                    "timestep_embedder": nn.Linear(1, d),
+                    "fm_head": nn.Conv2d(d, 3, 1),
+                }
+            )
+
+        def patchify(self, x, p, channel_first=True):
+            return x
+
+        def extract_feature(self, flat_pixels, gen_model=True, grid_hw=None):
+            return torch.zeros((1, 4, 8), dtype=torch.float32)
+
+    class _DummyU15Runtime:
+        def __init__(self):
+            self.model = _DummyU15Model(8)
+            self.decoder = self.model.language_model.model
+            self.device = torch.device("cpu")
+            self.height = 4
+            self.width = 4
+            self.patch = 2
+            self.grid = (2, 2)
+            self.tokens = 4
+
+        def noise_scale(self):
+            return 1.0
+
+        def times(self):
+            return [0.0, 0.25, 0.5, 0.75, 1.0]
+
+        def prefix(self, text):
+            return SimpleNamespace(cache=None, indexes=None)
+
+    # 1. LoRA mode: zero-init parity, UND stays frozen, legacy {"weights": ...} load works
+    rt_lora = _DummyU15Runtime()
+    ad_lora = U15Adapter(rt_lora, U15Config(width=4, height=4, corrector_mode="lora", lora_rank=2))
+    assert isinstance(ad_lora.corrector, U15GenCorrector)
+    assert all("q_proj." not in k for k in ad_lora.corrector.trainable_parameters())
+    assert not rt_lora.decoder.layers[0].self_attn.q_proj.weight.requires_grad
+    sd_lora = ad_lora.corrector.state_dict_trainable()
+    ad_lora.corrector.load_state_dict_trainable({"weights": sd_lora}, strict=True)
+
+    # 2. Full-DiT (full GEN branch) training mode: UND stays frozen, only GEN params trainable
+    rt_full = _DummyU15Runtime()
+    ad_full = U15Adapter(rt_full, U15Config(width=4, height=4, corrector_mode="full_dit", keep_base_copy=False))
+    tparams = ad_full.corrector.trainable_parameters()
+    assert len(tparams) > 0
+    assert not rt_full.decoder.layers[0].self_attn.q_proj.weight.requires_grad
+    assert rt_full.decoder.layers[0].self_attn.q_proj_mot_gen.weight.requires_grad
+    sd_full = ad_full.corrector.state_dict_trainable()
+    assert next(iter(sd_full.values())).dtype == torch.bfloat16
+
+    # 3. Full-DiT inference mode: isolated frozen native GEN copy vs adapted GEN copy
+    rt_inf = _DummyU15Runtime()
+    ad_inf = U15Adapter(rt_inf, U15Config(width=4, height=4, corrector_mode="full_dit", keep_base_copy=True))
+    assert ad_inf.corrector.adapted_layers[0].self_attn.q_proj_mot_gen is not ad_inf.corrector.native_layers[0].self_attn.q_proj_mot_gen
+    ad_inf.corrector.load_state_dict_trainable(sd_full, strict=True)
+
+
+def test_canonical_three_backbone_configs_and_calibrated_priors():
+    from pathlib import Path
+    from qwen_latent_cot.reflective_t2i.generators import (
+        SD35_NATIVE_LATENT_STD,
+        U15_NATIVE_PIXEL_STD,
+        Z_IMAGE_NATIVE_LATENT_STD,
+    )
+
+    cfg_dir = Path(__file__).resolve().parents[1] / "configs" / "reflective_t2i"
+    expected = {
+        "z_image.json": ("z_image_s3dit", 16, Z_IMAGE_NATIVE_LATENT_STD),
+        "sd35.json": ("diffusers_sd35", 16, SD35_NATIVE_LATENT_STD),
+        "sensenova_u15.json": ("sensenova_u15", 3, U15_NATIVE_PIXEL_STD),
+    }
+    assert sorted(p.name for p in cfg_dir.glob("*.json")) == sorted(expected.keys())
+    for fname, (adapter_name, ch, prior) in expected.items():
+        cfg = json.loads((cfg_dir / fname).read_text(encoding="utf-8"))
+        assert cfg["protocol"] == "reflective_t2i_v1"
+        assert cfg["generator"]["adapter"] == adapter_name
+        assert cfg["corrector"]["mode"] == "full_dit"
+        assert cfg["corrector"]["condition_mode"] == "feedback_only"
+        rcfg = cfg["reflection"]
+        assert 0.0 < rcfg["escalation_rewind_progress"] < rcfg["read_progress"] < rcfg["stop_progress"] < 1.0
+        assert 0.0 < rcfg["restart_progress"] < 1.0
+        assert rcfg["restart_source"] == "native_tail"
+        assert len(rcfg["restart_target_std"]) == ch
+        assert tuple(rcfg["restart_target_std"]) == pytest.approx(prior, abs=1e-4)
+        tcfg = cfg["training"]
+        assert tcfg["ema_decay"] > 0.0
+        assert tcfg["rewind_min_progress"] == pytest.approx(rcfg["escalation_rewind_progress"])
+        assert tcfg["move_oversample"] >= 1
+
+
+@pytest.mark.parametrize("noise_scale", [1.0, 2.0])
+def test_manifold_preserving_rewind_and_channel_std_calibration(noise_scale):
+    geom = LinearFlowGeometry(prediction_type="v_to_clean", noise_scale=noise_scale)
+    g = torch.Generator().manual_seed(17)
+    x = torch.randn((32, 4, 8, 8), generator=g)
+    eps = geom.sample_noise(tuple(x.shape), device=x.device, generator=g)
+    z_p0 = geom.interpolate(x, eps, 0.24)
+    z_rew = geom.manifold_preserving_rewind(z_p0, 0.24, 0.16, generator=torch.Generator().manual_seed(29))
+    residual_noise = (z_rew - 0.16 * x) / (1.0 - 0.16)
+    assert abs(float(residual_noise.std().item()) - noise_scale) < 0.05
+
+    with pytest.raises(ValueError):
+        geom.manifold_preserving_rewind(z_p0, 0.24, 0.30)
+
+    collapsed = torch.randn((1, 4, 16, 16), generator=torch.Generator().manual_seed(5))
+    collapsed[:, 0] = collapsed[:, 0] * 0.25 + 3.0
+    collapsed[:, 1] = collapsed[:, 1] * 2.0 - 1.0
+    target = (1.0, 1.0, 1.0, 1.0)
+    cal, ratio = geom.calibrate_channel_std(collapsed, target, min_scale=1.0, max_scale=1.8)
+    assert ratio > 0.0
+    # Collapsed channel boosted by clamped 1.8x while preserving its spatial mean
+    assert float(cal[:, 0].mean().item()) == pytest.approx(float(collapsed[:, 0].mean().item()), abs=1e-5)
+    assert float(cal[:, 0].std().item()) == pytest.approx(float(collapsed[:, 0].std().item()) * 1.8, rel=1e-4)
+    # Already-sharp channel (> target_std) stays untouched (upward-only)
+    assert torch.allclose(cal[:, 1], collapsed[:, 1], atol=1e-6)
+
+
+@pytest.mark.parametrize("restart_source", ["native_tail", "exit_clean"])
+def test_transition_and_pipeline_with_shallow_rewind_and_restart_projection(restart_source):
+    gen = _StubFlowGenerator()
+    with torch.no_grad():
+        for name, p in gen.corrector.trainable_parameters().items():
+            if ".lora_b." in name:
+                p.fill_(0.1)
+
+    tcfg = TransitionConfig(
+        read_progress=0.30,
+        stop_progress=0.60,
+        rewind_progress=0.20,
+        restart_progress=0.26,
+        restart_source=restart_source,
+        restart_target_std=(1.0, 1.0, 1.0, 1.0),
+        restart_adain_max_scale=1.8,
+        edit_cfg_scale=1.0,
+    )
+    pipe = ReflectiveT2IPipeline(
+        gen,
+        None,
+        PipelineConfig(
+            read_progress=0.30,
+            stop_progress=0.60,
+            guidance_scale=4.0,
+            transition=tcfg,
+        ),
+    )
+    res = pipe.run(
+        "a photo of a laptop left of a cow",
+        seed=42,
+        arm="D_oracle_feedback",
+        oracle_instruction="Move the cow to the right of the laptop.",
+    )
+    assert res.telemetry["triggered"] is True
+    assert len(res.transitions) == 1
+    tel = res.transitions[0].telemetry
+    assert tel["transition"] == "window_bridge_restart"
+    assert tel["rewound"] is True
+    assert tel["start_progress"] == pytest.approx(0.20)
+    assert tel["output_progress"] == pytest.approx(0.26)
+    assert tel["restart_progress"] == pytest.approx(0.26)
+    assert tel["restart_source"] == restart_source
+    assert tel["restart_std_ratio"] is not None
+    assert res.transitions[0].state.progress == pytest.approx(0.26)
+    assert torch.isfinite(res.final_tensor).all()

@@ -64,12 +64,12 @@ class ReflectionDecision:
 
 @dataclass
 class TransitionResult:
-    """Output of IsochronicTransitionV2 state correction."""
+    """Output of Window-Bounded Flow Bridge state correction."""
 
     state: LatentState
     clean_target_est: torch.Tensor
-    clean_source_est: torch.Tensor
-    eps_anchor: torch.Tensor
+    clean_source_est: torch.Tensor | None = None
+    eps_anchor: torch.Tensor | None = None
     telemetry: dict[str, Any] = field(default_factory=dict)
 
 

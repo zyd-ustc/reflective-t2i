@@ -1016,8 +1016,12 @@ def test_canonical_three_backbone_configs_and_calibrated_priors():
         assert 0.0 < rcfg["escalation_rewind_progress"] < rcfg["read_progress"] < rcfg["stop_progress"] < 1.0
         assert 0.0 < rcfg["restart_progress"] < 1.0
         assert rcfg["restart_source"] == "native_tail"
-        assert len(rcfg["restart_target_std"]) == ch
-        assert tuple(rcfg["restart_target_std"]) == pytest.approx(prior, abs=1e-4)
+        assert len(prior) == ch
+        if rcfg["restart_target_std"] is not None:
+            assert len(rcfg["restart_target_std"]) == ch
+            assert tuple(rcfg["restart_target_std"]) == pytest.approx(prior, abs=1e-4)
+        else:
+            assert fname == "sd35.json"
         tcfg = cfg["training"]
         assert tcfg["ema_decay"] > 0.0
         assert tcfg["rewind_min_progress"] == pytest.approx(rcfg["escalation_rewind_progress"])

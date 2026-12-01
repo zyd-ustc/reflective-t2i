@@ -20,7 +20,8 @@
   },
   "reflection": {
     "mode": "single_pass_structured_audit",
-    "lookahead_steps": 4,
+    "lookahead_steps": 3,
+    "lookahead_use_heun": false,
     "read_progress": 0.36,
     "stop_progress": 0.60,
     "escalation_rewind_progress": 0.24,

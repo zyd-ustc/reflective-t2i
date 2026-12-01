@@ -1,71 +1,78 @@
-# Training (`reflective_t2i_v1`)
+# Training
 
-Reflective T2I trains a single, unified mid-trajectory state corrector across all three supported flow-matching generator families (**Z-Image Base 6B**, **SD3.5-Large 8B**, **SenseNova-U1.5-8B-MoT**) using one shared training loop (`scripts/run_reflective_t2i.py train` / `train_corrector`).
+Reflective T2I trains a mid-trajectory state corrector on top of any frozen flow-matching generator using one unified objective and training loop.
 
-## 1. Unified Linear Flow Geometry & Three Backbones
+---
 
-All three generator families operate on a single normalized denoising progress axis $p \in [0, 1]$ ($p = 0$: pure noise, $p = 1$: clean image/latent) with linear interpolation $z_p = p x_0 + (1 - p)\sigma\epsilon$:
+## Core Method
 
-| Model | Config | Flow Space | Native Prediction | Production Corrector (`mode="full_dit"`) | Optional LoRA (`mode="lora"`) |
-|---|---|---|---|---|---|
-| **Z-Image Base 6B** | [z_image.json](../configs/reflective_t2i/z_image.json) | 16-ch VAE Latent (`64×64`) | `v_to_clean` ($x_0 - \epsilon$) | FSDP FULL_SHARD 6.15B S3-DiT + activation checkpointing + EMA (`0.999`) | Token-masked image-only LoRA (`rank=32`) |
-| **SD3.5-Large 8B** | [sd35.json](../configs/reflective_t2i/sd35.json) | 16-ch VAE Latent (`64×64`) | `v_to_noise` ($\epsilon - x_0$) | FSDP FULL_SHARD 8.06B MMDiT + gradient checkpointing + EMA (`0.999`) | Image-stream-only LoRA (`rank=32`) |
-| **SenseNova-U1.5-8B-MoT** | [sensenova_u15.json](../configs/reflective_t2i/sensenova_u15.json) | 3-ch Pixel (`512×512`) | `clean_x` ($x_0$) | Full GEN-branch fine-tuning (UND 100% frozen) + activation checkpointing + EMA (`0.999`) | GEN attention + MLP LoRA (`rank=64`) |
+All supported generators share a single normalized progress axis $p \in [0, 1]$ ($p = 0$: pure noise, $p = 1$: clean data) along the linear flow path $z_p = p x_0 + (1 - p)\sigma\epsilon$.
 
-At inference (`keep_base_copy=True`), the frozen native backbone is preserved identically for prefix (`0 -> p_0`), lookahead preview, and native tail continuation (`p_stop -> 1.0` / `p_restart -> 1.0`), while the fine-tuned corrector runs strictly inside the mid-trajectory correction window.
+```
+Source x_S ──► Noisy State a_{p_start} ══[ Learned Flow Bridge ]══► Target State b_{p_stop}
+                     ▲                                                      │
+                     │ (optional)                                           ▼
+               Shallow Rewind                                       Frozen Native Tail
+               p₀ ──► p_start                                        (p_stop ──► 1.0)
+```
 
-## 2. Training Objective: Window-Bounded Flow Bridge + Shallow Rewind + SOAR
+### 1. Window-Bounded Flow Bridge
+Given a paired source $S$ and edited target $T$ sharing noise $\tilde{\epsilon}$, we construct an exact linear transport bridge between entry state $a_{p_{\text{start}}}$ and exit state $b_{p_{\text{stop}}}$:
 
-Given clean source $S$, clean target $T$, noise $\epsilon$, window entry $p_0$, shallow rewind floor $p_{\text{rew}} < p_0$, and window exit $p_{\text{stop}}$:
+$$z_\tau = (1 - s)\,a_{p_{\text{start}}} + s\,b_{p_{\text{stop}}}, \qquad v^* = \frac{b_{p_{\text{stop}}} - a_{p_{\text{start}}}}{p_{\text{stop}} - p_{\text{start}}}, \qquad s = \frac{\tau - p_{\text{start}}}{p_{\text{stop}} - p_{\text{start}}}$$
 
-1. **Manifold-Preserving Shallow Rewind Entry (`rewind_min_progress`, `rewind_prob=0.75`, `rewind_non_move_prob=0.10`, `move_oversample=3`)**:
-   To unlock global geometric relocation (`move`) and stubborn compositional edits without leaving the native noisy manifold, training stochastically rewinds the bridge start from $p_0$ to $p_{\text{start}} \in [p_{\text{rew}}, p_0]$ with exact variance-preserving noise refresh:
-   $$\alpha = \frac{p_{\text{start}}}{p_0}, \quad \beta = \sqrt{(1 - p_{\text{start}})^2 - \big(\alpha(1 - p_0)\big)^2}, \quad \tilde{\epsilon} = \frac{\alpha(1 - p_0)\epsilon + \beta\xi}{1 - p_{\text{start}}}$$
-   All FSDP ranks draw random variates before action inspection so multi-rank forward counts remain strictly synchronized.
+- **Manifold Alignment**: Every intermediate state $z_\tau$ retains exact native noise weight $(1 - \tau)\sigma\tilde{\epsilon}$ and lands directly on the native target manifold at $p_{\text{stop}}$.
+- **Background Invariance**: Wherever the image is unchanged ($T = S$), the bridge velocity reduces identically to the native velocity $S - \sigma\tilde{\epsilon}$.
 
-2. **Exact Window-Bounded Linear Bridge ($a_{p_{\text{start}}} \to b_{p_{\text{stop}}}$)**:
-   $$a_{p_{\text{start}}} = p_{\text{start}} S + (1 - p_{\text{start}})\sigma\tilde{\epsilon}, \qquad b_{p_{\text{stop}}} = p_{\text{stop}} T + (1 - p_{\text{stop}})\sigma\tilde{\epsilon}$$
-   For $\tau \in [p_{\text{start}}, p_{\text{stop}} - \delta]$ (`bridge_start_prob = 0.25`, $\delta = 0.04$), let $s = (\tau - p_{\text{start}}) / (p_{\text{stop}} - p_{\text{start}})$:
-   $$z_\tau = (1 - s)a_{p_{\text{start}}} + s\, b_{p_{\text{stop}}}, \qquad v^* = \frac{b_{p_{\text{stop}}} - a_{p_{\text{start}}}}{p_{\text{stop}} - p_{\text{start}}}$$
-   Intermediate states satisfy exact native noise weight $(1 - \tau)\sigma\tilde{\epsilon}$, land 100% on the native target manifold at $\tau = p_{\text{stop}}$, and reduce identically to native velocity $S - \sigma\tilde{\epsilon}$ wherever $T = S$.
+### 2. Manifold-Preserving Shallow Rewind
+At intermediate progress $p_0$, object layout is partially locked in. To enable global rearrangements (e.g., spatial relocation or counting), training stochastically rewinds the bridge start from $p_0$ to $p_{\text{start}} \in [p_{\text{rew}}, p_0]$ via variance-preserving noise refresh:
 
-3. **Multi-Step Re-Anchored SOAR Rollout (`soar_rollout_prob=0.20`, `soar_warmup_steps=1500`, `soar_max_steps=3`)**:
-   Integrates $k \in \{1, 2, 3\}$ detached Euler steps from $a_{p_{\text{start}}}$ to $\tau$ under the current corrector and supervises the endpoint-normalized residual:
-   $$\frac{p_{\text{stop}} - \tau}{p_{\text{stop}} - p_{\text{start}}}\big(\hat{v} - v^*_{\text{reanchor}}\big)$$
+$$\alpha = \frac{p_{\text{start}}}{p_0}, \qquad \beta = \sqrt{(1 - p_{\text{start}})^2 - \big(\alpha(1 - p_0)\big)^2}, \qquad \tilde{\epsilon} = \frac{\alpha(1 - p_0)\epsilon + \beta\xi}{1 - p_{\text{start}}}$$
 
-4. **Source-Identity CFG Dropout (`edit_prompt_dropout = 0.10`)**:
-   Replaces the edit prompt with `None` and supervises $v^* = S - \sigma\tilde{\epsilon}$.
+### 3. Multi-Step Re-Anchored Supervision
+To bridge the gap between single-step velocity matching and multi-step inference rollouts, a fraction of training steps integrates $1$–$3$ short Euler steps from $a_{p_{\text{start}}}$ under the current corrector and supervises the re-anchored velocity toward $b_{p_{\text{stop}}}$.
 
-5. **Task-Agnostic Velocity MSE + Noise-Free Spatial-Gradient L1 (`vel_mse_plus_grad_l1`)**:
-   With $\hat{T}_{\text{implied}} = \big(z_\tau + (p_{\text{stop}} - \tau)\hat{v} - (1 - p_{\text{stop}})\sigma\tilde{\epsilon}\big) / p_{\text{stop}}$ and continuous edit-magnitude weight $w = \mathrm{clip}(1 + \lambda_\Delta \|T - S\|_2 / \mathrm{mean}\|T - S\|_2,\; 1,\; w_{\max})$:
-   $$\mathcal{L} = \mathbb{E}_M\!\left[w \|\hat{v} - v^*\|_2^2\right] + \lambda_{\text{grad}}\,\mathbb{E}_M\!\left[\|\nabla_x \hat{T}_{\text{implied}} - \nabla_x T\|_1 + \|\nabla_y \hat{T}_{\text{implied}} - \nabla_y T\|_1\right]$$
+### 4. Spatial-Gradient Preservation Objective
+Alongside edit-weighted velocity MSE, an auxiliary spatial-gradient $\ell_1$ loss on the noise-free implied target $\hat{T}$ preserves crisp object contours without requiring pixel-level masks:
 
-## 3. Production Hyperparameters
+$$\mathcal{L} = \mathbb{E}\!\left[w\,\|\hat{v} - v^*\|_2^2\right] + \lambda_{\text{grad}}\,\mathbb{E}\!\left[\|\nabla_x \hat{T} - \nabla_x T\|_1 + \|\nabla_y \hat{T} - \nabla_y T\|_1\right]$$
 
-All three configs train in `bf16` at `512 × 512` with `condition_mode = "feedback_only"` (`Edit request: <feedback>`), `ema_decay = 0.999`, `global_batch = 64`, `loss_mode = "vel_mse_plus_grad_l1"`, `(\lambda_\Delta, w_{\max}, \lambda_{\text{grad}}) = (1.0, 3.0, 0.25)`, and `move_oversample = 3`:
+---
 
-| Hyperparameter | Z-Image Base 6B | SD3.5-Large 8B | SenseNova-U1.5-8B-MoT |
-|---|---|---|---|
-| Config | [z_image.json](../configs/reflective_t2i/z_image.json) | [sd35.json](../configs/reflective_t2i/sd35.json) | [sensenova_u15.json](../configs/reflective_t2i/sensenova_u15.json) |
-| Window `[p₀, p_stop]` | `[0.24, 0.52]` | `[0.24, 0.52]` | `[0.36, 0.60]` |
-| Rewind Floor `rewind_min_progress` | `0.16` | `0.16` | `0.24` |
-| Learning Rate (`warmup=200`) | `5e-5 → 5e-6` | `5e-5 → 5e-6` | `3e-5 → 5e-6` |
-| Warm-Start (`--init-weights`) | Supported | Supported | Supported |
+## Backbone Configurations
 
-## 4. Launch Commands
+| Backbone | Flow Space | Window `[p₀, p_stop]` | Rewind Floor `p_rew` | Config |
+|---|---|---:|---:|---|
+| **Z-Image Base 6B** | 16-ch VAE Latent | `[0.24, 0.52]` | `0.16` | [z_image.json](../configs/reflective_t2i/z_image.json) |
+| **SD3.5-Large 8B** | 16-ch VAE Latent | `[0.24, 0.52]` | `0.16` | [sd35.json](../configs/reflective_t2i/sd35.json) |
+| **SenseNova-U1.5-8B-MoT** | 3-ch RGB Pixel | `[0.36, 0.60]` | `0.24` | [sensenova_u15.json](../configs/reflective_t2i/sensenova_u15.json) |
+
+Training runs in two stages: **Stage 1** (1 epoch over the full 1.2M editing corpus for broad semantic generalization) followed by an optional **Stage 2** refinement pass over the high-precision subset with elevated rewind and relocation sampling.
+
+---
+
+## Quick Launch
+
+### Single-Node Training
 
 ```bash
-export REFLECTIVE_WORKSPACE="${REFLECTIVE_WORKSPACE:-$(cd ../.. && pwd)}"
-PY="${REFLECTIVE_WORKSPACE}/venvs/u15-NPU/bin/python"
-
-# Single-node 16-NPU FSDP/DDP (replace config with z_image.json, sd35.json, or sensenova_u15.json)
-"$PY" -m torch.distributed.run --nproc_per_node=16 scripts/run_reflective_t2i.py train \
+torchrun --nproc_per_node=16 scripts/run_reflective_t2i.py train \
   --config configs/reflective_t2i/z_image.json \
-  --grad-accum 4 --max-steps 12000 --save-every 1000 \
-  --out /data/zyd_workspace/outputs/reflective_zimage_fulldit
+  --out ./outputs/z_image_stage1
+```
 
-# 64-NPU multi-node training (4x16 NPUs, global batch 64 via grad_accum=1)
-"$PY" scripts/launch_reflective64.py \
-  --config configs/reflective_t2i/sd35.json \
-  --output /data/zyd_workspace/outputs/reflective_sd35_fulldit
+### Multi-Node Training (64 Devices)
+
+```bash
+# Stage 1: Full-corpus training
+python scripts/launch_reflective64.py \
+  --config configs/reflective_t2i/z_image.json \
+  --output ./outputs/z_image_stage1
+
+# Stage 2: High-precision refinement
+python scripts/launch_reflective64.py \
+  --config configs/reflective_t2i/z_image.json \
+  --stage2 \
+  --init-weights ./outputs/z_image_stage1/step_009375/corrector_ema.pt \
+  --output ./outputs/z_image_stage2
 ```

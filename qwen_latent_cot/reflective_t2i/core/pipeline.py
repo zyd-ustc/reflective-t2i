@@ -32,7 +32,8 @@ ExperimentArm = Literal[
 class PipelineConfig:
     read_progress: float = 0.24
     stop_progress: float = 0.52
-    lookahead_steps: int = 4
+    lookahead_steps: int = 3
+    lookahead_use_heun: bool = False
     guidance_scale: float = 4.0
     cfg_interval: tuple[float, float] = (0.0, 0.80)
     max_corrections: int = 1
@@ -90,6 +91,23 @@ class ReflectiveT2IPipeline:
             condition_mode=self.config.condition_mode,
         )
 
+    def _lookahead_preview(
+        self,
+        state,
+        orig_cond: ConditionBundle,
+        null_cond: ConditionBundle | None,
+    ):
+        cfg = self.config
+        return self.generator.lookahead_preview(
+            state,
+            orig_cond,
+            null_cond,
+            cfg.guidance_scale,
+            steps=cfg.lookahead_steps,
+            cfg_interval=cfg.cfg_interval,
+            use_heun=bool(cfg.lookahead_use_heun),
+        )
+
     @torch.no_grad()
     def run(
         self,
@@ -134,7 +152,8 @@ class ReflectiveT2IPipeline:
                 telemetry={"wall_seconds": round(time.perf_counter() - t_start, 4), "triggered": False},
             )
 
-        # Shared native prefix 0 -> p0 (caching native clean estimate at p0)
+        # Shared native prefix 0 -> p0 (no extra clean-estimate NFE at p0)
+        t_pref0 = time.perf_counter()
         state, cached_clean = self.generator.sample_until(
             z_init,
             p0,
@@ -142,8 +161,9 @@ class ReflectiveT2IPipeline:
             null_cond,
             cfg.guidance_scale,
             cfg_interval=cfg.cfg_interval,
-            return_clean_at_end=True,
+            return_clean_at_end=False,
         )
+        prefix_sec = time.perf_counter() - t_pref0
 
         previews = []
         decisions: list[ReflectionDecision] = []
@@ -153,9 +173,7 @@ class ReflectiveT2IPipeline:
         if arm == "B_rewrite_resample":
             if self.observer is None:
                 raise ValueError("Arm B_rewrite_resample requires an ObserverBackend")
-            preview = self.generator.lookahead_preview(
-                state, orig_cond, null_cond, cfg.guidance_scale, steps=cfg.lookahead_steps
-            )
+            preview = self._lookahead_preview(state, orig_cond, null_cond)
             previews.append(preview)
             decision = self.policy.reflect(self.observer, preview, prompt)
             decisions.append(decision)
@@ -203,14 +221,18 @@ class ReflectiveT2IPipeline:
             if self.observer is None:
                 raise ValueError("Arm C_reflective requires an ObserverBackend")
             state_p0 = state.detach_clone()
-            preview = self.generator.lookahead_preview(
-                state_p0, orig_cond, null_cond, cfg.guidance_scale, steps=cfg.lookahead_steps
-            )
+            t_prev0 = time.perf_counter()
+            preview = self._lookahead_preview(state_p0, orig_cond, null_cond)
+            preview_sec = time.perf_counter() - t_prev0
             previews.append(preview)
+
+            t_v1 = time.perf_counter()
             decision = self.policy.reflect(self.observer, preview, prompt)
+            vlm1_sec = time.perf_counter() - t_v1
             decisions.append(decision)
 
             if decision.outcome != "edit" or not decision.instruction:
+                t_tail0 = time.perf_counter()
                 final_tensor = self.generator.continue_native(
                     state_p0,
                     orig_cond,
@@ -218,8 +240,10 @@ class ReflectiveT2IPipeline:
                     cfg.guidance_scale,
                     cfg_interval=cfg.cfg_interval,
                 )
+                final_img = self.generator.decode_preview(final_tensor)
+                tail_sec = time.perf_counter() - t_tail0
                 return PipelineResult(
-                    image=self.generator.decode_preview(final_tensor),
+                    image=final_img,
                     final_tensor=final_tensor,
                     preview_images=previews,
                     decisions=decisions,
@@ -230,10 +254,17 @@ class ReflectiveT2IPipeline:
                         "triggered": False,
                         "escalated": False,
                         "num_corrections": 0,
+                        "stage_timings": {
+                            "prefix_sec": round(prefix_sec, 4),
+                            "preview_sec": round(preview_sec, 4),
+                            "vlm_1_sec": round(vlm1_sec, 4),
+                            "tail_sec": round(tail_sec, 4),
+                        },
                     },
                 )
 
             # Stage 1: minimal-perturbation forward bridge (p0 -> p_stop + restart projection)
+            t_f0 = time.perf_counter()
             fwd_transition = IsochronicTransitionV2(replace(cfg.transition, rewind_progress=None))
             edit_cond = self._build_edit_condition(prompt, decision)
             tr_fwd = fwd_transition.apply(
@@ -256,10 +287,13 @@ class ReflectiveT2IPipeline:
                 cfg_interval=cfg.cfg_interval,
             )
             fwd_img = self.generator.decode_preview(fwd_tensor)
+            fwd_sec = time.perf_counter() - t_f0
             previews.append(fwd_img)
 
             # Stage 2: closed-loop verification; escalate to shallow rewind ONLY if still unsatisfied
+            t_v2 = time.perf_counter()
             verify_decision = self.policy.reflect(self.observer, fwd_img, prompt)
+            vlm2_sec = time.perf_counter() - t_v2
             decisions.append(verify_decision)
             if verify_decision.outcome != "edit":
                 return PipelineResult(
@@ -274,9 +308,17 @@ class ReflectiveT2IPipeline:
                         "triggered": True,
                         "escalated": False,
                         "num_corrections": 1,
+                        "stage_timings": {
+                            "prefix_sec": round(prefix_sec, 4),
+                            "preview_sec": round(preview_sec, 4),
+                            "vlm_1_sec": round(vlm1_sec, 4),
+                            "fwd_sec": round(fwd_sec, 4),
+                            "vlm_2_sec": round(vlm2_sec, 4),
+                        },
                     },
                 )
 
+            t_r0 = time.perf_counter()
             rew_transition = IsochronicTransitionV2(
                 replace(cfg.transition, rewind_progress=float(cfg.escalation_rewind_progress))
             )
@@ -299,8 +341,10 @@ class ReflectiveT2IPipeline:
                 cfg.guidance_scale,
                 cfg_interval=cfg.cfg_interval,
             )
+            final_img = self.generator.decode_preview(final_tensor)
+            rewind_sec = time.perf_counter() - t_r0
             return PipelineResult(
-                image=self.generator.decode_preview(final_tensor),
+                image=final_img,
                 final_tensor=final_tensor,
                 preview_images=previews,
                 decisions=decisions,
@@ -311,6 +355,14 @@ class ReflectiveT2IPipeline:
                     "triggered": True,
                     "escalated": True,
                     "num_corrections": 2,
+                    "stage_timings": {
+                        "prefix_sec": round(prefix_sec, 4),
+                        "preview_sec": round(preview_sec, 4),
+                        "vlm_1_sec": round(vlm1_sec, 4),
+                        "fwd_sec": round(fwd_sec, 4),
+                        "vlm_2_sec": round(vlm2_sec, 4),
+                        "rewind_sec": round(rewind_sec, 4),
+                    },
                 },
             )
 
@@ -339,9 +391,7 @@ class ReflectiveT2IPipeline:
             else:
                 if self.observer is None:
                     raise ValueError("Arm C_reflective requires an ObserverBackend")
-                preview = self.generator.lookahead_preview(
-                    state, orig_cond, null_cond, cfg.guidance_scale, steps=cfg.lookahead_steps
-                )
+                preview = self._lookahead_preview(state, orig_cond, null_cond)
                 previews.append(preview)
                 decision = self.policy.reflect(self.observer, preview, prompt)
 

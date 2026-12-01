@@ -1,101 +1,72 @@
-# Inference (`ReflectiveT2IPipeline`)
+# Inference
 
-Reflective T2I embeds a decoupled visual self-reflection loop, a window-bounded flow bridge, a training-free asymmetric restart manifold projection, and action-label-free progressive escalation inside any frozen flow-matching text-to-image generator.
+Reflective T2I wraps any frozen flow-matching generator in a lightweight mid-trajectory **Preview → Critique → Correct → Verify** loop.
 
-## 1. Closed-Loop Progressive Escalation Architecture
+---
+
+## How It Works
 
 ```
-prompt, z_0
-  │
-  ▼  1. Native Prefix (0 → p₀)                   [Frozen base generator]
-z_{p0} ──► 2. 4-Step Lookahead Preview           [Heun + 3 Euler steps on detached copy]
-  │                │
-  │                ▼  3. External VLM Observer + ReflectionPolicy
-  │             Qwen3-VL-8B-Instruct (vllm-ascend, --enable-prefix-caching)
-  │             Single-pass structured JSON audit + confidence gate (>= 0.75)
-  │                │
-  │         ┌──────┴──────┐
-  │    satisfied        edit (compile_concise_imperative)
-  │         │             │
-  │         │             ▼  4a. Stage 1 — Minimal-Perturbation Forward Bridge
-  │         │          Window bridge (p₀ → p_stop) → Native tail clean draft x_sem
-  │         │          → Upward-only fixed-std AdaIN (min_scale=1.0, max_scale=1.8)
-  │         │          → Fresh isotropic noise at p_restart → Native tail (p_restart → 1.0) → I_fwd
-  │         │             │
-  │         │             ▼  4b. Closed-Loop Verification (same VLM Observer, zero action tags)
-  │         │       ┌─────┴─────┐
-  │         │   satisfied   still edit
-  │         │       │           │
-  │         │       │           ▼  4c. Stage 2 — Shallow-Rewind Escalation from saved z_{p0}
-  │         │       │        Manifold-preserving rewind (p₀ → p_rew)
-  │         │       │        → Bridge (p_rew → p_stop) → x_sem → FixStd → p_restart → Native tail
-  ▼         ▼       ▼           ▼
-Native Tail      Keep I_fwd  Escalated Output
+Prompt, z₀
+   │
+   ▼  1. Native Prefix (0 → p₀)                [Frozen generator, computed once]
+ z_{p0} ──► 2. 3-Step Euler Preview            [Fast lookahead on detached copy]
+   │              │
+   │              ▼  3. Visual Critique        [External VLM observer]
+   │       ┌──────┴──────┐
+   │   satisfied        edit
+   │       │             │
+   │       │             ▼  4. Stage 1 — Forward Correction
+   │       │         Bridge (p₀ → p_stop) → Asymmetric Restart → Native Tail → I_fwd
+   │       │             │
+   │       │             ▼  5. Closed-Loop Verification
+   │       │       ┌─────┴─────┐
+   │       │   satisfied   still edit
+   │       │       │           │
+   │       │       │           ▼  6. Stage 2 — Shallow-Rewind Escalation (from saved z_{p0})
+   │       │       │       Rewind (p₀ → p_rew) → Bridge → Asymmetric Restart → Native Tail
+   ▼       ▼       ▼           ▼
+Native Tail    Keep I_fwd   Escalated Output
 ```
 
-## 2. Why Asymmetric Restart Projection + Progressive Escalation Works
+### Key Mechanisms
 
-1. **Training-Free Asymmetric Restart Projection (`IsochronicTransitionV2`)**:
-   - After the mid-window bridge (`p_start -> p_stop`), integrating the short native tail (`p_stop -> 1.0`, `restart_source="native_tail"`) solidifies thin edited object contours into clean semantic draft `x_sem`.
-   - Upward-only per-channel spatial variance calibration (`calibrate_channel_std`) restores MMSE-collapsed channel variance against an **offline, image-agnostic native channel-std prior** (`Z_IMAGE_NATIVE_LATENT_STD`, `SD35_NATIVE_LATENT_STD`, `U15_NATIVE_PIXEL_STD`; zero target leakage).
-   - Re-injecting fresh isotropic noise at `p_restart` (`0.26` for Z-Image/SD3.5, `0.32` for U1.5) and finishing with the frozen native tail eliminates Stage-1 haze and ghosting with zero extra training.
+1. **Fast Mid-Trajectory Preview**: A 3-step Euler lookahead from $z_{p_0}$ reveals global layout, object counts, and attributes early—allowing the generator to reuse the shared high-noise prefix (`0 → p₀`) for every subsequent branch.
+2. **Training-Free Asymmetric Restart Projection**: After the correction window exits at $p_{\text{stop}}$, extracting the clean semantic draft, applying calibrated variance restoration where needed, and re-noising at $p_{\text{restart}}$ lets the frozen native generator project the edited layout back onto its sharp photorealistic manifold.
+3. **Action-Label-Free Progressive Escalation**: Every triggered prompt first attempts minimal-perturbation forward correction (`p₀ → p_stop`) to preserve background fidelity. Only when visual verification judges the result still unsatisfied does the pipeline escalate from the saved $z_{p_0}$ to shallow rewind (`p_rew → p_stop`), requiring zero hand-crafted routing rules.
 
-2. **Action-Label-Free Progressive Escalation (`C_P1_Escalate`)**:
-   - Every triggered prompt first attempts the minimal-perturbation forward pass (`p_0 -> p_stop`), preserving maximum background fidelity (`BG = 8.4–9.3`, `L1 ~ 0.14`, `0%` ghosting).
-   - Only when the VLM observer judges `I_fwd` still unsatisfied does the pipeline escalate from the saved `z_{p0}` to shallow manifold-preserving rewind (`p_0 -> p_rew`), unlocking stubborn layout/spatial/count edits without relying on heuristic action tags or brittle latent thresholds.
+---
 
-## 3. Production Backbone Defaults
+## Default Inference Settings
 
-| Setting | Z-Image Base 6B | SD3.5-Large 8B | SenseNova-U1.5-8B-MoT |
-|---|---:|---:|---:|
-| Config | [z_image.json](../configs/reflective_t2i/z_image.json) | [sd35.json](../configs/reflective_t2i/sd35.json) | [sensenova_u15.json](../configs/reflective_t2i/sensenova_u15.json) |
-| Native Steps / Guidance | `30` / `4.0` | `40` / `4.5` | `50` / `4.0` |
-| Window `[p₀, p_stop]` | `[0.24, 0.52]` | `[0.24, 0.52]` | `[0.36, 0.60]` |
-| Escalation Rewind `p_rew` | `0.16` | `0.16` | `0.24` |
-| Restart Progress `p_restart` | `0.26` | `0.26` | `0.32` |
-| Calibrated Channel-Std Prior | 16-ch VAE (`mean=0.655`) | 16-ch VAE (`mean=0.618`) | 3-ch RGB (`mean=0.467`) |
-| `edit_cfg_scale` / `condition_mode` | `1.0` / `feedback_only` | `1.0` / `feedback_only` | `1.0` / `feedback_only` |
+| Backbone | Steps / CFG | Preview | Window `[p₀, p_stop]` | Rewind `p_rew` | Restart `p_restart` |
+|---|---:|---|---:|---:|---:|
+| **Z-Image Base 6B** | `30` / `4.0` | `3-step Euler` | `[0.24, 0.52]` | `0.16` | `0.26` |
+| **SD3.5-Large 8B** | `40` / `4.5` | `3-step Euler` | `[0.24, 0.52]` | `0.16` | `0.26` |
+| **SenseNova-U1.5-8B-MoT** | `50` / `4.0` | `3-step Euler` | `[0.36, 0.60]` | `0.24` | `0.32` |
 
-## 4. Production Deployment & CLI
+---
 
-### VLM Observer Serving (`vllm-ascend`)
+## Usage
+
+### 1. Start an OpenAI-Compatible VLM Observer
+
+Serve `Qwen3-VL-8B-Instruct` via any OpenAI-compatible vision server (e.g., `vllm serve`):
 
 ```bash
-export ASCEND_RT_VISIBLE_DEVICES=3
-/data/zyd_workspace/qwen_pe/venv/qwen-pe-vllm-ascend/bin/vllm serve \
-  /data/zyd_workspace/models/Qwen3-VL-8B-Instruct \
-  --host 127.0.0.1 --port 8192 \
-  --served-model-name qwen3-vl-8b \
-  --dtype bfloat16 \
-  --max-model-len 4096 \
-  --gpu-memory-utilization 0.85 \
-  --enable-prefix-caching \
-  --enforce-eager
+vllm serve Qwen/Qwen3-VL-8B-Instruct --host 127.0.0.1 --port 8192
 ```
 
-### Single-Prompt Inference (Any Backbone)
+### 2. Run Closed-Loop Generation
 
 ```bash
-PY=/data/zyd_workspace/bagel-LatentCoT/venvs/u15-NPU/bin/python
-
-"$PY" scripts/run_reflective_t2i.py infer \
+python scripts/run_reflective_t2i.py infer \
   --config configs/reflective_t2i/z_image.json \
-  --checkpoint /path/to/checkpoint_dir \
+  --checkpoint ./checkpoints/z_image/corrector_ema.pt \
   --observer-url http://127.0.0.1:8192/v1 \
-  --prompt "a photo of three red apples on a wooden table" \
-  --seed 42 --arm C_reflective --out /path/to/out
+  --prompt "a photo of three red apples to the left of a blue mug" \
+  --seed 42 \
+  --out ./outputs/demo
 ```
 
-### Distributed Multi-Benchmark Evaluation
-
-```bash
-"$PY" scripts/bench_reflective_t2i64.py prepare --out "$OUT" --include-geneval --include-t2i-compbench
-"$PY" scripts/bench_reflective_t2i64.py gen-prefix --config "$CFG" --out "$OUT" --rank 0 --world 16 --device npu:0
-"$PY" scripts/bench_reflective_t2i64.py reflect    --config "$CFG" --out "$OUT" --vllm-url http://127.0.0.1:8192/v1 --concurrency 16 --rank 0 --world 1
-"$PY" scripts/bench_reflective_t2i64.py gen-arms   --config "$CFG" --checkpoint "$CKPT" --out "$OUT" --rank 0 --world 16 --device npu:0
-"$PY" scripts/bench_reflective_t2i64.py gen-r1-imp --config "$CFG" --checkpoint "$CKPT" --base-dir "$OUT" --out "$OUT" --rank 0 --world 16 --device npu:0
-"$PY" scripts/bench_reflective_t2i64.py reflect-r2 --config "$CFG" --base-dir "$OUT" --out "$OUT" --vllm-url http://127.0.0.1:8192/v1 --concurrency 16 --rank 0 --world 1
-"$PY" scripts/bench_reflective_t2i64.py gen-r2     --config "$CFG" --checkpoint "$CKPT" --base-dir "$OUT" --out "$OUT" --rank 0 --world 16 --device npu:0
-"$PY" scripts/bench_reflective_t2i64.py score-iter --base-dir "$OUT" --out "$OUT" --vllm-url http://127.0.0.1:8192/v1 --concurrency 16 --rank 0 --world 1
-"$PY" scripts/bench_reflective_t2i64.py merge-iter --base-dir "$OUT" --out "$OUT"
-```
+To run the frozen baseline without reflection for side-by-side comparison, pass `--arm A_native`.

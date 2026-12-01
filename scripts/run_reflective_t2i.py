@@ -453,7 +453,10 @@ def cmd_infer(args):
         PipelineConfig(
             read_progress=float(rcfg["read_progress"]),
             stop_progress=float(rcfg["stop_progress"]),
-            lookahead_steps=int(rcfg.get("lookahead_steps", 4)),
+            lookahead_steps=int(
+                args.lookahead_steps if args.lookahead_steps is not None else rcfg.get("lookahead_steps", 3)
+            ),
+            lookahead_use_heun=bool(rcfg.get("lookahead_use_heun", False)),
             guidance_scale=float(gcfg.get("guidance_scale", 4.0)),
             cfg_interval=tuple(float(v) for v in gcfg.get("cfg_interval", (0.0, 0.80))),
             max_corrections=int(rcfg.get("max_corrections", 1)),
@@ -603,6 +606,7 @@ def main():
     si.add_argument("--rewind-progress", type=float, default=None)
     si.add_argument("--escalation-rewind-progress", type=float, default=None)
     si.add_argument("--disable-escalation", action="store_true")
+    si.add_argument("--lookahead-steps", type=int, default=None)
     si.add_argument("--restart-progress", type=float, default=None)
     si.add_argument("--restart-source", choices=["native_tail", "exit_clean"], default=None)
     si.add_argument("--device", default="npu:0")

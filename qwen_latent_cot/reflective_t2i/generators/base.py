@@ -20,7 +20,7 @@ def segment_progress_grid(grid: Sequence[float], start: float, end: float) -> li
 
 
 def preview_progress_subgrid(grid: Sequence[float], start: float, steps: int = 4) -> list[float]:
-    k = max(2, int(steps))
+    k = max(1, int(steps))
     tail = segment_progress_grid(grid, start, 1.0)
     if len(tail) < 3:
         return [float(start) + (1.0 - float(start)) * i / k for i in range(k + 1)]
@@ -164,21 +164,26 @@ class GeneratorAdapter(ABC):
         uncond: ConditionBundle | None,
         cfg_scale: float,
         *,
-        steps: int = 4,
+        steps: int = 3,
         cfg_interval: tuple[float, float] = (0.0, 0.80),
+        use_heun: bool = False,
     ) -> Image.Image:
-        """Multi-step Heun+Euler lookahead preview on a detached copy without mutating ``state``."""
+        """Multi-step lookahead preview on a detached copy without mutating ``state``."""
         sub = preview_progress_subgrid(self.progress_grid(), state.progress, steps=steps)
         z = state.tensor.detach().float().clone()
 
-        # First interval uses 2nd-order Heun predictor-corrector for sharp object emergence
-        dt0 = sub[1] - sub[0]
-        _, v0 = self._native_guided_clean_and_v(z, sub[0], cond, uncond, cfg_scale, cfg_interval)
-        proposal = z + dt0 * v0
-        _, v1 = self._native_guided_clean_and_v(proposal, sub[1], cond, uncond, cfg_scale, cfg_interval)
-        z = z + 0.5 * dt0 * (v0 + v1)
+        if use_heun and len(sub) >= 2:
+            # First interval uses 2nd-order Heun predictor-corrector for sharp object emergence
+            dt0 = sub[1] - sub[0]
+            _, v0 = self._native_guided_clean_and_v(z, sub[0], cond, uncond, cfg_scale, cfg_interval)
+            proposal = z + dt0 * v0
+            _, v1 = self._native_guided_clean_and_v(proposal, sub[1], cond, uncond, cfg_scale, cfg_interval)
+            z = z + 0.5 * dt0 * (v0 + v1)
+            rem = zip(sub[1:-1], sub[2:])
+        else:
+            rem = zip(sub[:-1], sub[1:])
 
-        for left, right in zip(sub[1:-1], sub[2:]):
+        for left, right in rem:
             _, v = self._native_guided_clean_and_v(z, left, cond, uncond, cfg_scale, cfg_interval)
             z = z + (right - left) * v
         return self.decode_preview(z)

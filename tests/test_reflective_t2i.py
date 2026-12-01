@@ -880,6 +880,46 @@ def test_progressive_reflective_escalation_stays_fwd_or_escalates_to_rewind():
     assert not torch.allclose(res_pass.final_tensor, res_esc.final_tensor)
 
 
+def test_euler_three_step_lookahead_reduces_nfe():
+    gen = _StubFlowGenerator()
+    orig_predict = gen.predict_clean
+    calls = {"n": 0}
+
+    def counting_predict(*args, **kwargs):
+        calls["n"] += 1
+        return orig_predict(*args, **kwargs)
+
+    gen.predict_clean = counting_predict  # type: ignore[method-assign]
+
+    sat_json = json.dumps({"match": True, "action": "none", "instruction": "", "confidence": 0.95})
+    cfg_heun4 = PipelineConfig(
+        read_progress=0.24,
+        stop_progress=0.52,
+        lookahead_steps=4,
+        lookahead_use_heun=True,
+        guidance_scale=4.0,
+        escalation_rewind_progress=0.16,
+    )
+    cfg_euler3 = PipelineConfig(
+        read_progress=0.24,
+        stop_progress=0.52,
+        lookahead_steps=3,
+        lookahead_use_heun=False,
+        guidance_scale=4.0,
+        escalation_rewind_progress=0.16,
+    )
+
+    calls["n"] = 0
+    ReflectiveT2IPipeline(gen, _ScriptedObserver([sat_json]), cfg_heun4).run("a red apple", seed=7, arm="C_reflective")
+    nfe_heun4 = calls["n"]
+
+    calls["n"] = 0
+    ReflectiveT2IPipeline(gen, _ScriptedObserver([sat_json]), cfg_euler3).run("a red apple", seed=7, arm="C_reflective")
+    nfe_euler3 = calls["n"]
+
+    assert nfe_euler3 < nfe_heun4
+
+
 def test_u15_gen_corrector_lora_and_full_dit_und_isolation():
     from qwen_latent_cot.reflective_t2i.generators.u15 import U15Adapter, U15Config, U15GenCorrector
 
@@ -1013,6 +1053,8 @@ def test_canonical_three_backbone_configs_and_calibrated_priors():
         assert cfg["corrector"]["mode"] == "full_dit"
         assert cfg["corrector"]["condition_mode"] == "feedback_only"
         rcfg = cfg["reflection"]
+        assert rcfg["lookahead_steps"] == 3
+        assert rcfg["lookahead_use_heun"] is False
         assert 0.0 < rcfg["escalation_rewind_progress"] < rcfg["read_progress"] < rcfg["stop_progress"] < 1.0
         assert 0.0 < rcfg["restart_progress"] < 1.0
         assert rcfg["restart_source"] == "native_tail"

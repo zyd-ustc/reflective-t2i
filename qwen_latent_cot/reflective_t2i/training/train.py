@@ -99,6 +99,57 @@ def _sync_gradients(params: list[torch.nn.Parameter]) -> None:
         p.grad.div_(world)
 
 
+def _partition_params_by_numel(params: list[torch.nn.Parameter], world_size: int) -> list[int]:
+    """Assign each parameter to an owner rank to balance ZeRO-1 optimizer memory."""
+    loads = [0] * max(1, int(world_size))
+    owners = [0] * len(params)
+    for idx, p in sorted(enumerate(params), key=lambda kv: -kv[1].numel()):
+        owner = min(range(len(loads)), key=lambda r: loads[r])
+        owners[idx] = owner
+        loads[owner] += p.numel()
+    return owners
+
+
+def _zero1_reduce_and_clip(
+    params: list[torch.nn.Parameter],
+    owners: list[int],
+    my_params: list[torch.nn.Parameter],
+    *,
+    rank: int,
+    world_size: int,
+    max_norm: float,
+    device,
+) -> float:
+    """Reduce each grad to its owner rank, free non-owner grads, and clip globally."""
+    w_f = float(world_size)
+    for p, owner in zip(params, owners):
+        if p.grad is None:
+            p.grad = torch.zeros_like(p.data)
+        dist.reduce(p.grad, dst=owner, op=dist.ReduceOp.SUM)
+        if rank == owner:
+            p.grad.div_(w_f)
+        else:
+            p.grad = None
+
+    local_sq = torch.zeros(1, device=device, dtype=torch.float32)
+    for p in my_params:
+        if p.grad is not None:
+            local_sq.add_(p.grad.detach().float().square().sum())
+    dist.all_reduce(local_sq, op=dist.ReduceOp.SUM)
+    grad_norm = float(local_sq.sqrt().item())
+    if math.isfinite(grad_norm) and max_norm > 0.0 and grad_norm > max_norm:
+        scale = float(max_norm) / (grad_norm + 1e-6)
+        for p in my_params:
+            if p.grad is not None:
+                p.grad.mul_(scale)
+    return grad_norm
+
+
+def _zero1_broadcast_weights(params: list[torch.nn.Parameter], owners: list[int]) -> None:
+    for p, owner in zip(params, owners):
+        dist.broadcast(p.data, src=owner)
+
+
 def cosine_lr(step: int, total_steps: int, cfg: TrainConfig) -> float:
     lo, hi = float(cfg.lr_final), float(cfg.lr)
     warmup = int(cfg.warmup_steps)
@@ -269,16 +320,27 @@ def train_corrector(
     fsdp_mod = _get_fsdp_module(generator_adapter)
     named_params = generator_adapter.corrector.trainable_parameters()
     params = list(named_params.values())
-    optimizer = torch.optim.AdamW(
-        params,
-        lr=float(train_cfg.lr),
-        betas=tuple(float(b) for b in train_cfg.betas),
-        weight_decay=float(train_cfg.weight_decay),
-        foreach=False,
-    )
     ema_decay = float(train_cfg.ema_decay)
     total_trainable_numel = sum(p.numel() for p in params)
     large_non_fsdp = fsdp_mod is None and total_trainable_numel > 500_000_000
+    use_zero1 = large_non_fsdp and dist.is_initialized() and int(world_size) > 1
+    if use_zero1:
+        param_owners = _partition_params_by_numel(params, int(world_size))
+        my_params = [p for p, owner in zip(params, param_owners) if owner == rank]
+    else:
+        param_owners = []
+        my_params = params
+    optimizer = (
+        torch.optim.AdamW(
+            my_params,
+            lr=float(train_cfg.lr),
+            betas=tuple(float(b) for b in train_cfg.betas),
+            weight_decay=float(train_cfg.weight_decay),
+            foreach=False,
+        )
+        if my_params
+        else None
+    )
     ema_state = (
         {
             k: (p.detach().to(device="cpu", dtype=torch.float32).clone() if large_non_fsdp else p.detach().float().clone())
@@ -293,7 +355,10 @@ def train_corrector(
     epoch = 0
     if resume_from:
         start_step, tstate = load_corrector_checkpoint(
-            resume_from, generator_adapter, optimizer=optimizer, ema_state=ema_state
+            resume_from,
+            generator_adapter,
+            optimizer=None if use_zero1 else optimizer,
+            ema_state=ema_state,
         )
         cursor = int(tstate.get("cursor", 0))
         epoch = int(tstate.get("epoch", 0))
@@ -323,10 +388,13 @@ def train_corrector(
     for step in range(start_step + 1, int(max_steps) + 1):
         t0 = time.perf_counter()
         lr = cosine_lr(step, int(max_steps), train_cfg)
-        for group in optimizer.param_groups:
-            group["lr"] = lr
-
-        optimizer.zero_grad(set_to_none=True)
+        if optimizer is not None:
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+            optimizer.zero_grad(set_to_none=True)
+        if use_zero1:
+            for p in params:
+                p.grad = None
         accum_loss = 0.0
         accum_vel = 0.0
         accum_grad = 0.0
@@ -373,12 +441,25 @@ def train_corrector(
 
         if fsdp_mod is not None:
             grad_norm = float(fsdp_mod.clip_grad_norm_(float(train_cfg.gradient_clip)))
+        elif use_zero1:
+            grad_norm = _zero1_reduce_and_clip(
+                params,
+                param_owners,
+                my_params,
+                rank=rank,
+                world_size=int(world_size),
+                max_norm=float(train_cfg.gradient_clip),
+                device=generator_adapter.device,
+            )
         else:
             _sync_gradients(params)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(params, float(train_cfg.gradient_clip)))
         if not math.isfinite(grad_norm):
             raise RuntimeError(f"Non-finite grad_norm at rank={rank} step={step}")
-        optimizer.step()
+        if optimizer is not None:
+            optimizer.step()
+        if use_zero1:
+            _zero1_broadcast_weights(params, param_owners)
         if ema_state is not None:
             decay = min(ema_decay, (1.0 + step) / (10.0 + step))
             with torch.no_grad():

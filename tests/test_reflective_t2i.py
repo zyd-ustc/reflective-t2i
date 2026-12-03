@@ -1456,3 +1456,49 @@ def test_p1_unified_forward_hook_nfe_accounting():
         nfe_res["prefix_nfe"] + nfe_res["bridge_nfe"] + nfe_res["restart_draft_nfe"] + nfe_res["tail_nfe"]
         == gen.gt["total"]
     )
+
+
+def test_restart_source_corrector_clean_uses_corrector_and_edit_cond():
+    gen = _StubFlowGenerator()
+    with torch.no_grad():
+        for p in gen.corrector.trainable_parameters().values():
+            p.fill_(0.25)
+
+    state_p0 = LatentState(tensor=torch.ones(1, 4, 2, 2) * 0.3, progress=0.24)
+    orig_cond = gen.encode_prompt("one apple")
+    edit_cond = gen.encode_edit_condition(feedback="Add one apple.", original_prompt="one apple")
+    null_cond = gen.encode_prompt(None)
+
+    base_kw = dict(
+        read_progress=0.24,
+        stop_progress=0.32,
+        rewind_progress=0.14,
+        restart_progress=0.24,
+        edit_cfg_scale=1.5,
+        trust_region_rho=2.0,
+        max_rollout_steps=4,
+    )
+    tr_b = IsochronicTransitionV2(TransitionConfig(restart_source="exit_clean", **base_kw)).apply(
+        gen,
+        state_p0,
+        edit_cond,
+        original_cond=orig_cond,
+        null_cond=null_cond,
+        tail_cond=orig_cond,
+        generator=torch.Generator(device="cpu").manual_seed(77),
+    )
+    tr_c = IsochronicTransitionV2(TransitionConfig(restart_source="corrector_clean", **base_kw)).apply(
+        gen,
+        state_p0,
+        edit_cond,
+        original_cond=orig_cond,
+        null_cond=null_cond,
+        tail_cond=orig_cond,
+        generator=torch.Generator(device="cpu").manual_seed(77),
+    )
+    assert tr_b.telemetry["restart_source"] == "exit_clean"
+    assert tr_c.telemetry["restart_source"] == "corrector_clean"
+    assert tr_b.telemetry["draft_nfe"] == 1
+    assert tr_c.telemetry["draft_nfe"] == 1
+    assert not torch.allclose(tr_b.clean_target_est, tr_c.clean_target_est)
+    assert not torch.allclose(tr_b.state.tensor, tr_c.state.tensor)

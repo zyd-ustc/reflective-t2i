@@ -10,7 +10,7 @@ import torch
 from .contracts import ConditionBundle, LatentState, TransitionResult, track_adapter_nfe
 
 
-RestartSource = Literal["native_tail", "fast_draft", "exit_clean"]
+RestartSource = Literal["native_tail", "fast_draft", "exit_clean", "corrector_clean"]
 
 
 @dataclass
@@ -160,7 +160,7 @@ class IsochronicTransitionV2:
             p_restart = float(cfg.restart_progress)
             if not 0.0 < p_restart < 1.0:
                 raise ValueError(f"Expected 0 < restart_progress ({p_restart}) < 1")
-            if cfg.restart_source not in ("native_tail", "fast_draft", "exit_clean"):
+            if cfg.restart_source not in ("native_tail", "fast_draft", "exit_clean", "corrector_clean"):
                 raise ValueError(f"Unsupported restart_source: {cfg.restart_source}")
 
             nat_cfg = float(cfg.native_guidance_scale if native_guidance_scale is None else native_guidance_scale)
@@ -198,6 +198,11 @@ class IsochronicTransitionV2:
                             cfg_interval=nat_interval,
                         )
                         x_sem = x_sem.float()
+                elif cfg.restart_source == "corrector_clean":
+                    x_sem = generator_adapter.predict_clean(
+                        q, p_stop, edit_cond, use_corrector=True
+                    ).float()
+                    fallback_draft_calls = 1
                 else:
                     x_sem = (
                         generator_adapter.predict_clean(q, p_stop, eff_tail_cond, use_corrector=False).float()

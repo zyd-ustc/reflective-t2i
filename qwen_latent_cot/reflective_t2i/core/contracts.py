@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import contextlib
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 from PIL import Image
 import torch
@@ -53,7 +54,6 @@ class ReflectionDecision:
     action: EditAction = "none"
     instruction: str = ""
     target_rewrite: str = ""
-    coarse_region_hint: str = ""
     confidence: float = 1.0
     gated_by: str | None = None
     gated_instruction: str | None = None
@@ -131,3 +131,14 @@ class StateCorrector(ABC):
     @abstractmethod
     def load_state_dict_trainable(self, state_dict: dict[str, torch.Tensor], *, strict: bool = True) -> None:
         """Restore corrector parameters into an already-attached generator."""
+
+
+@contextlib.contextmanager
+def track_adapter_nfe(adapter: Any) -> Iterator[dict[str, int]]:
+    """Context manager capturing exact backbone forward counts (`total`, `base`, `corrector`)."""
+    if hasattr(adapter, "track_nfe"):
+        with adapter.track_nfe() as counts:
+            yield counts
+        return
+    counts = {"total": 0, "base": 0, "corrector": 0}
+    yield counts

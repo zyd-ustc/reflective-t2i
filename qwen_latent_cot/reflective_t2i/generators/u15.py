@@ -1,4 +1,4 @@
-"""Self-contained SenseNova-U1.5-8B-MoT GeneratorAdapter (pixel-space MoT, full-GEN & GEN-LoRA)."""
+"""Self-contained SenseNova-U1.5-8B-MoT GeneratorAdapter (pixel-space MoT, GEN-LoRA)."""
 
 from __future__ import annotations
 
@@ -57,10 +57,8 @@ class U15Config:
     timestep_shift: float = 3.0
     dtype: str = "bfloat16"
     t_eps: float = 0.05
-    corrector_mode: str = "full_dit"  # "full_dit" | "lora"
-    keep_base_copy: bool = False
     init_weights_path: str | None = None
-    lora_rank: int = 64
+    lora_rank: int = 96
     activation_checkpointing: bool = True
 
 
@@ -200,28 +198,18 @@ def _layer_view(original: nn.Module) -> nn.Module:
 
 
 class U15GenCorrector(StateCorrector):
-    """GEN-branch state corrector for SenseNova-U1.5-8B-MoT (UND stays 100% frozen).
+    """GEN-branch LoRA state corrector for SenseNova-U1.5-8B-MoT (UND stays 100% frozen).
 
-    - ``mode="full_dit"``: fine-tunes all GEN attention/MLP/norm/fm_modules projections
-      (with isolated frozen GEN copy when ``keep_base_copy=True`` for inference).
-    - ``mode="lora"``: zero-initialized ``_GENLoRA`` on GEN attention + GEN MLP projections.
+    Wraps GEN attention + GEN MLP projections with zero-initialized ``_GENLoRA``.
     """
 
     def __init__(
         self,
         rt: U15Runtime,
         *,
-        mode: str = "full_dit",
-        keep_base_copy: bool = False,
-        lora_rank: int = 64,
-        save_dtype: torch.dtype = torch.bfloat16,
+        lora_rank: int = 96,
     ) -> None:
-        if mode not in ("full_dit", "lora"):
-            raise ValueError(f"Unsupported U15 corrector_mode: {mode}")
         self.rt = rt
-        self.mode = mode
-        self.keep_base_copy = bool(keep_base_copy)
-        self.save_dtype = save_dtype
         self._active = False
 
         rt.model.eval().requires_grad_(False)
@@ -233,54 +221,22 @@ class U15GenCorrector(StateCorrector):
         self._trainable: dict[str, nn.Parameter] = {}
         self.adapters = nn.ModuleDict()
 
-        if mode == "lora":
-            views = []
-            for idx, orig in enumerate(rt.decoder.layers):
-                layer = _layer_view(orig)
-                for group, names in (("self_attn", GEN_ATTN_LINEARS), ("mlp_mot_gen", GEN_MLP_LINEARS)):
-                    owner = getattr(layer, group)
-                    for name in names:
-                        adapter = _GENLoRA(getattr(owner, name), int(lora_rank))
-                        key = f"layer_{idx}_{name}"
-                        self.adapters[key] = adapter
-                        setattr(owner, name, adapter)
-                        self._trainable[f"adapters.{key}.a"] = adapter.a
-                        self._trainable[f"adapters.{key}.b"] = adapter.b
-                views.append(layer)
-            self.adapted_layers = tuple(views)
-            self.adapted_norm = self.native_norm
-            self.adapted_fm = self.native_fm
-        else:
-            views = []
-            for idx, orig in enumerate(rt.decoder.layers):
-                layer = _layer_view(orig)
-                for group, names in (("self_attn", GEN_ATTN_LINEARS), ("mlp_mot_gen", GEN_MLP_LINEARS)):
-                    owner = getattr(layer, group)
-                    for name in names:
-                        proj = getattr(owner, name)
-                        target = copy.deepcopy(proj) if keep_base_copy else proj
-                        if keep_base_copy:
-                            target.eval().requires_grad_(False)
-                        else:
-                            target.train().requires_grad_(True)
-                        setattr(owner, name, target)
-                        for pn, p in target.named_parameters():
-                            self._trainable[f"layers.{idx}.{group}.{name}.{pn}"] = p
-                views.append(layer)
-            self.adapted_layers = tuple(views)
-
-            self.adapted_norm = copy.deepcopy(self.native_norm) if keep_base_copy else self.native_norm
-            self.adapted_fm = copy.deepcopy(self.native_fm) if keep_base_copy else self.native_fm
-            if keep_base_copy:
-                self.adapted_norm.eval().requires_grad_(False)
-                self.adapted_fm.eval().requires_grad_(False)
-            else:
-                self.adapted_norm.train().requires_grad_(True)
-                self.adapted_fm.train().requires_grad_(True)
-            for pn, p in self.adapted_norm.named_parameters():
-                self._trainable[f"norm_mot_gen.{pn}"] = p
-            for pn, p in self.adapted_fm.named_parameters():
-                self._trainable[f"fm_modules.{pn}"] = p
+        views = []
+        for idx, orig in enumerate(rt.decoder.layers):
+            layer = _layer_view(orig)
+            for group, names in (("self_attn", GEN_ATTN_LINEARS), ("mlp_mot_gen", GEN_MLP_LINEARS)):
+                owner = getattr(layer, group)
+                for name in names:
+                    adapter = _GENLoRA(getattr(owner, name), int(lora_rank))
+                    key = f"layer_{idx}_{name}"
+                    self.adapters[key] = adapter
+                    setattr(owner, name, adapter)
+                    self._trainable[f"adapters.{key}.a"] = adapter.a
+                    self._trainable[f"adapters.{key}.b"] = adapter.b
+            views.append(layer)
+        self.adapted_layers = tuple(views)
+        self.adapted_norm = self.native_norm
+        self.adapted_fm = self.native_fm
 
     def set_active(self, active: bool) -> None:
         self._active = bool(active)
@@ -293,8 +249,7 @@ class U15GenCorrector(StateCorrector):
         return dict(self._trainable)
 
     def state_dict_trainable(self) -> dict[str, torch.Tensor]:
-        dtype = torch.float32 if self.mode == "lora" else self.save_dtype
-        return {k: p.detach().to(device="cpu", dtype=dtype).clone() for k, p in self._trainable.items()}
+        return {k: p.detach().to(device="cpu", dtype=torch.float32).clone() for k, p in self._trainable.items()}
 
     def load_state_dict_trainable(self, state_dict: dict[str, torch.Tensor], *, strict: bool = True) -> None:
         # Support legacy u15_target_correction rank_00000.pt bundles {"weights": {...}}
@@ -314,7 +269,7 @@ class U15GenCorrector(StateCorrector):
 
 
 class U15Adapter(GeneratorAdapter):
-    """Frozen SenseNova-U1.5-8B-MoT pixel-space generator with full-GEN or GEN-LoRA corrector."""
+    """Frozen SenseNova-U1.5-8B-MoT pixel-space generator with GEN-LoRA corrector."""
 
     def __init__(
         self,
@@ -334,8 +289,6 @@ class U15Adapter(GeneratorAdapter):
         if attach_corrector:
             self.corrector = U15GenCorrector(
                 rt,
-                mode=str(config.corrector_mode),
-                keep_base_copy=bool(config.keep_base_copy),
                 lora_rank=int(config.lora_rank),
             )
             if config.init_weights_path:

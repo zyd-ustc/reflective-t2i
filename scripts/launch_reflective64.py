@@ -110,7 +110,7 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=None)
     p.add_argument("--lr-final", type=float, default=None)
     p.add_argument("--warmup-steps", type=int, default=None)
-    p.add_argument("--soar-warmup-steps", type=int, default=None)
+    p.add_argument("--rollout-warmup-steps", type=int, default=None)
     p.add_argument("--move-oversample", type=int, default=None)
     p.add_argument("--rewind-min-progress", type=float, default=None)
     p.add_argument("--rewind-prob", type=float, default=None)
@@ -150,7 +150,7 @@ def main() -> None:
     lr = args.lr if args.lr is not None else tcfg.get("lr")
     lr_final = args.lr_final if args.lr_final is not None else tcfg.get("lr_final")
     warmup_steps = args.warmup_steps if args.warmup_steps is not None else tcfg.get("warmup_steps")
-    soar_warmup_steps = args.soar_warmup_steps if args.soar_warmup_steps is not None else tcfg.get("soar_warmup_steps")
+    rollout_warmup_steps = args.rollout_warmup_steps if args.rollout_warmup_steps is not None else tcfg.get("rollout_warmup_steps")
     move_oversample = args.move_oversample if args.move_oversample is not None else tcfg.get("move_oversample")
     rewind_min = args.rewind_min_progress if args.rewind_min_progress is not None else tcfg.get("rewind_min_progress")
     rewind_prob = args.rewind_prob if args.rewind_prob is not None else tcfg.get("rewind_prob")
@@ -194,8 +194,8 @@ def main() -> None:
             cmd += ["--lr-final", str(lr_final)]
         if warmup_steps is not None:
             cmd += ["--warmup-steps", str(warmup_steps)]
-        if soar_warmup_steps is not None:
-            cmd += ["--soar-warmup-steps", str(soar_warmup_steps)]
+        if rollout_warmup_steps is not None:
+            cmd += ["--rollout-warmup-steps", str(rollout_warmup_steps)]
         if move_oversample is not None:
             cmd += ["--move-oversample", str(move_oversample)]
         if rewind_min is not None:

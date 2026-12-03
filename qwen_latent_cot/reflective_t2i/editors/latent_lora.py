@@ -63,17 +63,27 @@ class SwitchableLoRALinear(nn.Module):
         self.active_adapter: str | None = None
         self._token_mask_ctx = token_mask_ctx
 
-    def add_adapter(self, name: str, rank: int, alpha: float | None = None) -> None:
-        r = int(rank)
-        if r < 1:
+    def add_adapter(
+        self,
+        name: str,
+        rank: int,
+        alpha: float | None = None,
+        *,
+        use_rslora: bool = False,
+    ) -> None:
+        r_req = int(rank)
+        if r_req < 1:
             raise ValueError(f"LoRA rank must be positive, got {rank}")
+        r = min(r_req, int(self.base.in_features), int(self.base.out_features))
         device = self.base.weight.device
         a = nn.Parameter(torch.empty((r, self.base.in_features), device=device, dtype=torch.float32))
         b = nn.Parameter(torch.zeros((self.base.out_features, r), device=device, dtype=torch.float32))
         nn.init.kaiming_uniform_(a, a=math.sqrt(5))
         self.lora_a[name] = a
         self.lora_b[name] = b
-        self.scalings[name] = float(r if alpha is None else alpha) / float(r)
+        eff_alpha = float(r_req if alpha is None else alpha)
+        denom = math.sqrt(float(r)) if use_rslora else float(r)
+        self.scalings[name] = eff_alpha / denom
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
@@ -91,7 +101,7 @@ class SwitchableLoRALinear(nn.Module):
 
 
 def resolve_layer_indices(num_layers: int, scope: str | Sequence[int]) -> set[int]:
-    """Resolve ``'all'``, ``'interior'``, ``'middle_third'``, ``'upper_half'``, or explicit index list."""
+    """Resolve ``'all'``, ``'no_tail2'``, ``'interior'``, ``'middle_third'``, ``'upper_half'``, or explicit index list."""
     if num_layers <= 0:
         return set()
     if not isinstance(scope, str):
@@ -99,6 +109,9 @@ def resolve_layer_indices(num_layers: int, scope: str | Sequence[int]) -> set[in
     key = scope.strip().lower()
     if key == "all":
         return set(range(num_layers))
+    if key == "no_tail2":
+        tail_freeze = 2 if num_layers >= 4 else 0
+        return set(range(max(1, num_layers - tail_freeze)))
     if key == "interior":
         margin = max(1, num_layers // 10) if num_layers >= 4 else 0
         return set(range(margin, max(margin + 1, num_layers - margin)))
@@ -129,6 +142,7 @@ class LatentLoRAConfig:
     adapter_name: str = "corrector"
     rank: int = 16
     alpha: float | None = None
+    use_rslora: bool = False
     layer_scope: str | Sequence[int] = "middle_third"
     block_prefix: str = "layers"
     include_prefixes: tuple[str, ...] = ("layers.",)
@@ -187,7 +201,12 @@ class LatentLoRACorrector(StateCorrector):
                     token_mask_ctx=self.token_mask_ctx if use_mask else None,
                 )
                 _set_submodule(backbone, name, lora_mod)
-            lora_mod.add_adapter(config.adapter_name, config.rank, config.alpha)
+            lora_mod.add_adapter(
+                config.adapter_name,
+                config.rank,
+                config.alpha,
+                use_rslora=bool(config.use_rslora),
+            )
             self.wrapped[name] = lora_mod
 
         if not self.wrapped:
@@ -195,6 +214,15 @@ class LatentLoRACorrector(StateCorrector):
                 f"LatentLoRACorrector matched 0 modules (prefix={config.include_prefixes}, "
                 f"targets={config.target_suffixes}, scope={config.layer_scope})"
             )
+        self.telemetry = {
+            "mode": "lora",
+            "rank": int(config.rank),
+            "alpha": float(config.rank if config.alpha is None else config.alpha),
+            "use_rslora": bool(config.use_rslora),
+            "layer_scope": str(config.layer_scope),
+            "num_wrapped_linears": len(self.wrapped),
+            "trainable_params": sum(p.numel() for p in self.trainable_parameters().values()),
+        }
         self.set_active(False)
 
     def set_active(self, active: bool) -> None:

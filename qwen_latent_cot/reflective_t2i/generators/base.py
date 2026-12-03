@@ -1,14 +1,22 @@
-"""Abstract GeneratorAdapter with shared Euler/Heun flow sampling & lookahead preview."""
+"""Abstract GeneratorAdapter with shared Euler/Heun flow sampling, lookahead preview, and forward-hook NFE tracking."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Sequence
+import contextlib
+import functools
+from typing import Any, Iterator, Sequence
 
 from PIL import Image
 import torch
 
-from ..core.contracts import ConditionBundle, ConditionMode, LatentState, StateCorrector
+from ..core.contracts import (
+    ConditionBundle,
+    ConditionMode,
+    LatentState,
+    StateCorrector,
+    track_adapter_nfe,
+)
 from ..core.noise_geometry import LinearFlowGeometry
 
 
@@ -29,10 +37,62 @@ def preview_progress_subgrid(grid: Sequence[float], start: float, steps: int = 4
     return [float(tail[i]) for i in indices]
 
 
+def _wrap_forward_counter(fn):
+    if getattr(fn, "_nfe_wrapped", False):
+        return fn
+
+    @functools.wraps(fn)
+    def _wrapped(self, *args, **kwargs):
+        depth = int(getattr(self, "_nfe_call_depth", 0))
+        if depth == 0:
+            use_corr = bool(kwargs.get("use_corrector", False))
+            self._record_backbone_forward(use_corrector=use_corr)
+        self._nfe_call_depth = depth + 1
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._nfe_call_depth = depth
+
+    _wrapped._nfe_wrapped = True  # type: ignore[attr-defined]
+    return _wrapped
+
+
 class GeneratorAdapter(ABC):
     """Unified adapter contract for any frozen flow-matching T2I generator."""
 
     corrector: StateCorrector | None = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for method_name in ("predict_clean", "predict_v_clean"):
+            if method_name in cls.__dict__:
+                raw_fn = cls.__dict__[method_name]
+                if callable(raw_fn) and not getattr(raw_fn, "__isabstractmethod__", False):
+                    setattr(cls, method_name, _wrap_forward_counter(raw_fn))
+
+    def _record_backbone_forward(self, *, use_corrector: bool, count: int = 1) -> None:
+        stack: list[dict[str, int]] | None = getattr(self, "_nfe_stack", None)
+        if not stack:
+            return
+        n = int(count)
+        bucket = "corrector" if use_corrector else "base"
+        for tracker in stack:
+            tracker["total"] += n
+            tracker[bucket] += n
+
+    @contextlib.contextmanager
+    def track_nfe(self) -> Iterator[dict[str, int]]:
+        """Track exact backbone forwards (counting conditional and unconditional CFG calls separately)."""
+        stack: list[dict[str, int]] | None = getattr(self, "_nfe_stack", None)
+        if stack is None:
+            stack = []
+            self._nfe_stack = stack
+        tracker = {"total": 0, "base": 0, "corrector": 0}
+        stack.append(tracker)
+        try:
+            yield tracker
+        finally:
+            stack.pop()
 
     @property
     @abstractmethod
@@ -99,11 +159,11 @@ class GeneratorAdapter(ABC):
         fb = " ".join(str(feedback or "").split()).strip()
         if not fb:
             return self.encode_prompt(None)
-        if condition_mode == "feedback_only" or not original_prompt:
+        scene = " ".join(str(target_rewrite or original_prompt or "").split()).strip()
+        if condition_mode == "feedback_only" or not scene:
             text = f"Edit request: {fb}"
         elif condition_mode == "native_prompt_plus_feedback":
-            orig = " ".join(str(original_prompt).split()).strip()
-            text = f"Prompt: {orig}\nEdit request: {fb}"
+            text = f"Prompt: {scene}\nEdit request: {fb}"
         else:
             raise ValueError(f"Unsupported condition_mode: {condition_mode}")
         bundle = self.encode_prompt(text)
@@ -173,7 +233,6 @@ class GeneratorAdapter(ABC):
         z = state.tensor.detach().float().clone()
 
         if use_heun and len(sub) >= 2:
-            # First interval uses 2nd-order Heun predictor-corrector for sharp object emergence
             dt0 = sub[1] - sub[0]
             _, v0 = self._native_guided_clean_and_v(z, sub[0], cond, uncond, cfg_scale, cfg_interval)
             proposal = z + dt0 * v0
@@ -189,6 +248,77 @@ class GeneratorAdapter(ABC):
         return self.decode_preview(z)
 
     @torch.no_grad()
+    def lookahead_preview_with_cache(
+        self,
+        state: LatentState,
+        cond: ConditionBundle,
+        uncond: ConditionBundle | None,
+        cfg_scale: float,
+        *,
+        steps: int = 3,
+        cfg_interval: tuple[float, float] = (0.0, 0.80),
+    ) -> tuple[Image.Image, LatentState, torch.Tensor]:
+        """Compute lookahead preview while reusing the exact p0 native evaluation.
+
+        Returns `(preview_img, next_native_state, cached_clean_p0)` so untriggered prompts
+        skip re-evaluating `p0` on `continue_native` (-2 DiT NFEs) and triggered prompts
+        receive `cached_clean_p0` at 0 extra NFE.
+        """
+        p0 = float(state.progress)
+        z0 = state.tensor.detach().float()
+        x_pos0, v0 = self._native_guided_clean_and_v(z0, p0, cond, uncond, cfg_scale, cfg_interval)
+
+        tail_grid = segment_progress_grid(self.progress_grid(), p0, 1.0)
+        if len(tail_grid) >= 2:
+            p_next_native = float(tail_grid[1])
+            z_next_native = z0 + (p_next_native - p0) * v0
+            next_native_state = LatentState(
+                tensor=z_next_native, progress=p_next_native, valid_mask=state.valid_mask, meta=dict(state.meta)
+            )
+        else:
+            next_native_state = state.detach_clone()
+
+        sub = preview_progress_subgrid(self.progress_grid(), p0, steps=steps)
+        z_prev = z0 + (sub[1] - sub[0]) * v0
+        for left, right in zip(sub[1:-1], sub[2:]):
+            _, v = self._native_guided_clean_and_v(z_prev, left, cond, uncond, cfg_scale, cfg_interval)
+            z_prev = z_prev + (right - left) * v
+        return self.decode_preview(z_prev), next_native_state, x_pos0
+
+    @torch.no_grad()
+    def fast_draft_clean(
+        self,
+        state: LatentState,
+        cond: ConditionBundle,
+        uncond: ConditionBundle | None,
+        cfg_scale: float,
+        *,
+        steps: int = 2,
+        cfg_interval: tuple[float, float] = (0.0, 0.80),
+    ) -> tuple[torch.Tensor, int]:
+        """Fast 1..3-step native Euler clean-draft extraction from `state`."""
+        k = max(1, int(steps))
+        p_start = float(state.progress)
+        z = state.tensor.detach().float().clone()
+        nfe = 0
+        lo, hi = float(cfg_interval[0]), float(cfg_interval[1])
+        use_cfg_base = uncond is not None and float(cfg_scale) > 1.0 + 1e-6
+
+        if k == 1:
+            nodes = [p_start, 1.0]
+        elif k == 2:
+            mid = max(min(0.92, 0.5 * (p_start + 1.0)), min(0.82, hi + 0.01))
+            nodes = [p_start, mid, 1.0] if mid > p_start + 1e-3 else [p_start, 1.0]
+        else:
+            nodes = preview_progress_subgrid(self.progress_grid(), p_start, steps=k)
+
+        for left, right in zip(nodes[:-1], nodes[1:]):
+            _, v = self._native_guided_clean_and_v(z, left, cond, uncond, cfg_scale, cfg_interval)
+            nfe += 2 if (use_cfg_base and lo <= left <= hi) else 1
+            z = z + (right - left) * v
+        return z, nfe
+
+    @torch.no_grad()
     def continue_native(
         self,
         state: LatentState,
@@ -200,7 +330,13 @@ class GeneratorAdapter(ABC):
     ) -> torch.Tensor:
         """Hand state back to frozen native generator to finish sampling to p=1.0."""
         final, _ = self.sample_until(
-            state.tensor, 1.0, cond, uncond, cfg_scale, start_p=state.progress,
-            cfg_interval=cfg_interval, return_clean_at_end=False,
+            state.tensor,
+            1.0,
+            cond,
+            uncond,
+            cfg_scale,
+            start_p=state.progress,
+            cfg_interval=cfg_interval,
+            return_clean_at_end=False,
         )
         return final.tensor

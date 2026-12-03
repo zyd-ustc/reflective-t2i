@@ -1,35 +1,34 @@
-# Data
+# 数据与评测集
 
-Reflective T2I trains mid-trajectory state correctors purely from image editing triples `(source_image, target_image, edit_instruction)`—requiring no bounding boxes, no pixel masks, and no precomputed teacher trajectories.
+Reflective T2I 使用成对图像编辑三元组 `(source_image, target_image, edit_instruction)` 训练状态修正器，不需要边界框标注、分割掩码或预计算的教师采样轨迹。
 
 ---
 
-## 1. Training Corpus (`1.2M` Image Editing Pairs)
+## 1. 训练语料（`120 万` 成对图像编辑样本）
 
-All backbones are trained on a unified, deduplicated corpus of `1,200,000` training pairs covering object addition, removal, attribute/color/material modification, spatial relocation, counting, and local compositional edits.
+各生成基座统一在去重清洗后的 `1,200,000` 对图像编辑样本上训练 `LoRA` 状态修正器，覆盖物体新增、移除、颜色/材质属性修改、空间位置调整与数量修正。
 
-| Split | Pairs | Usage |
+| 数据集划分 | 样本对数 | 说明 |
 |---|---:|---|
-| **Train** | `1,200,000` | Stage-1 general editing capability |
-| **Annealing Subset** | `384,004` | High-precision Stage-2 compositional refinement |
-| **Validation** | `8,022` | Held-out model selection and visual inspection |
-| **Test** | `8,072` | Held-out paired editing evaluation |
+| **训练集（`train`）** | `1,200,000` | 状态修正器训练（`global_batch = 128` 对应 1 Epoch 共 `9,375` 步） |
+| **验证集（`val`）** | `8,022` | 模型选优、编辑幅度与背景保持度检查 |
+| **测试集（`test`）** | `8,072` | 留出集成对编辑定量评估 |
 
-### Data Quality & Geometry Guarantees
+### 画幅几何对齐规范
 
-- **Split Isolation**: Source families and prompt families are strictly partitioned across `train`, `val`, and `test` with zero overlap.
-- **Aspect-Preserving Shared Canvas**: Source and target pairs are verified to share identical aspect ratios and scaled uniformly into a `512 × 512` shared field of view; padded regions are masked out from all training losses.
-- **Feedback-Only Conditioning**: Instructions are formatted concisely (`Edit request: <instruction>`) so the corrector learns pure semantic transport independent of prompt verbosity.
+- **划分隔离**：源图簇（`source_family`）与提示词簇（`prompt_family`）在 `train`、`val`、`test` 之间互斥切分，数据加载器在读取清单时强制校验两类标识均不跨集泄漏。
+- **同视野缩放与边缘延拓**：配对的源图与目标图保持相同长宽比（加载器对裁剪后长宽比偏差超过 `2%` 的样本直接抛出异常拒绝静默拉伸，并支持通过 `audit_geometry()` 统计异常样本），统一等比缩放至 `512 × 512`。非正方形画幅的留白区域采用边缘像素延拓（`mode="edge"`）替代纯黑填充，避免边界阶跃信号经 VAE 下采样影响有效图像区；训练时通过掩码 `valid` 屏蔽填充区域的损失。
+- **场景描述与修改指令**：每条记录包含完整场景描述（`source_caption` / `target_caption`）与单句修改指令（`edit_instruction`），训练时组装为 `Prompt: <target_scene>\nEdit request: <instruction>`。
 
 ---
 
-## 2. Compositional Evaluation Suite (`4,033` Prompts)
+## 2. 组合性评测基准
 
-All backbones are evaluated under deterministic seeds using four frozen compositional text-to-image benchmarks and an independent `Qwen3-VL-8B-Instruct` judge:
+各生成基座统一固定随机种子，在标准组合性文生图基准上由独立的 `Qwen3-VL-8B-Instruct` 裁判模型评分：
 
-| Benchmark | Prompts | Focus | Primary Metrics |
+| 评测基准 | 提示词数量 | 考察内容 | 主要指标 |
 |---|---:|---|---|
-| **GenEval** | `553` | Single/two objects, counting, color, position, color attribution | 6-Category Macro Acc, Micro Acc |
-| **GenEval2** | `800` | Multi-constraint compositional scenes (`1–5+` atomic constraints) | Exact Acc (all atoms pass), Atomic QA Acc |
-| **GenEval++** | `280` | 7 hard multi-attribute / multi-object / spatial-count combinations | Exact Acc |
-| **T2I-CompBench++** | `2,400` | Color, shape, texture, 2D/3D spatial, non-spatial, numeracy, complex | Overall & Per-Category Acc |
+| **GenEval** | `553` | 单物体、双物体、计数、颜色、空间方位、颜色属性绑定 | 6 类宏平均准确率（Macro Acc）、微平均准确率（Micro Acc） |
+| **GenEval++** | `280` | 7 类多属性、多物体与空间-数量复合约束 | 样本级准确率（Exact Acc） |
+| **GenEval2** | `800` | 多约束组合场景（每条含 `1–5+` 个原子约束） | 全约束通过率（Exact Acc）、原子问答准确率（Atomic QA Acc） |
+| **T2I-CompBench++** | `2,400` | 颜色、形状、纹理、2D/3D 空间、非空间关系、数量与复合场景 | 总体及各子类准确率 |

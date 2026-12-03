@@ -1,92 +1,59 @@
-# Reflective T2I (`v1`)
+# Reflective T2I
 
-**Model-agnostic mid-trajectory self-reflection and state correction for frozen flow-matching text-to-image generators.**
+**面向冻结流匹配（Flow-Matching）文生图基座的早期自反思与连续潜空间状态转移框架。**
 
-Instead of generating a full image and resampling from scratch when compositional errors occur, Reflective T2I inspects an early lookahead preview at intermediate progress $p_0$, applies a window-bounded latent/pixel flow correction while keeping the base generator frozen, and hands control back to the native sampler.
+Reflective T2I 在去噪轨迹早期进度 $p_0$ 处通过快速积分预览读取草图语义，利用VLM定位组合性偏差，随后执行**连续状态转移算子**——经保方差浅回退 $p_0 \to p_{\text{rew}}$ 与早期窗口 `[p_rew, p_stop]` 内的 `Flow Bridge`修正全局构图，再于 $p_{\text{stop}}$ 处直接交还给原生冻结 ODE 轨迹完成中高频纹理合成。
 
 ```
-Native Prefix (0 → p₀) ──► 3-Step Euler Preview ──► VLM Visual Critique
-                                                            │
-                                               ┌────────────┴────────────┐
-                                           satisfied                   edit
-                                               │                         ▼
-                                               │     Stage 1: Forward Flow Bridge (p₀ → p_stop)
-                                               │     + Asymmetric Restart Projection → Native Tail
-                                               │                         ▼
-                                               │     Closed-Loop Visual Verification
-                                               │           ┌─────────────┴─────────────┐
-                                               │       satisfied                  still edit
-                                               │           │                           ▼
-                                               │           │     Stage 2: Shallow Rewind (p₀ → p_rew)
-                                               │           │     → Flow Bridge → Restart → Native Tail
-                                               ▼           ▼                           ▼
-                                      Native Tail     Keep Stage 1               Escalated Output
+原生前缀采样 (0 → p₀) ──► 2 步复用前瞻预览 ──► 紧凑 VLM 视觉审校 (~1.47 s)
+                                                        │
+                                   ┌────────────────────┴────────────────────┐
+                               无需修改                                    触发修正
+                                   │                                         ▼
+                                   │                      保方差流形浅回退 (p₀ → p_rew)
+                                   │                      → Flow Bridge (p_rew → p_stop)
+                                   │                      → 原生冻结 ODE 尾部续生 (p_stop → 1.0, rewrite)
+                                   │                                         │
+                                   ▼                                         ▼
+                        从缓存状态 z_{p_next} 继续原生采样             闭环复核（按需重投影迭代）
 ```
 
 ---
 
-## Core Ideas
+## 核心机制
 
-1. **Mid-Trajectory Intervention**: Intervening at early progress $p_0$ reuses the shared high-noise prefix (`52%–68%` of total sampling steps) rather than discarding the trajectory and resampling from $p = 0$.
-2. **Window-Bounded Flow Bridge**: A learned velocity corrector transports the intermediate state toward the edited target strictly inside $[p_{\text{start}}, p_{\text{stop}}]$, leaving unchanged regions invariant and landing on the native target manifold at exit.
-3. **Manifold-Preserving Shallow Rewind**: When an edit requires global spatial rearrangement (e.g., object relocation or counting), a variance-preserving rewind $p_0 \to p_{\text{rew}}$ relaxes geometric lock-in without leaving the native noisy manifold.
-4. **Training-Free Asymmetric Restart Projection**: Re-noising the edited semantic draft at $p_{\text{restart}}$ and finishing with the frozen generator restores photorealistic sharpness with zero additional training.
-5. **Action-Label-Free Progressive Escalation**: Triggered prompts first attempt minimal-perturbation forward correction to preserve background fidelity, escalating to shallow rewind only if visual verification remains unsatisfied.
-
----
-
-## Supported Backbones
-
-One unified framework spans single-stream latent, dual-stream latent, and pixel-space unified architectures:
-
-| Backbone | Flow Space | Config | Window `[p₀, p_stop]` | Rewind `p_rew` | Restart `p_restart` |
-|---|---|---|---:|---:|---:|
-| **Z-Image Base 6B** | 16-ch VAE Latent | [z_image.json](configs/reflective_t2i/z_image.json) | `[0.24, 0.52]` | `0.16` | `0.26` |
-| **SD3.5-Large 8B** | 16-ch VAE Latent | [sd35.json](configs/reflective_t2i/sd35.json) | `[0.24, 0.52]` | `0.16` | `0.26` |
-| **SenseNova-U1.5-8B-MoT** | 3-ch RGB Pixel | [sensenova_u15.json](configs/reflective_t2i/sensenova_u15.json) | `[0.36, 0.60]` | `0.24` | `0.32` |
+1. **早期前瞻预览**：在 $p_0$ 处，第 1 步欧拉前瞻严格对应原生调度器的下一网格状态 $z_{p_{\text{next}}}$。审校通过的样本（占常规提示词 `60%–80%`）直接从缓存的 $z_{p_{\text{next}}}$ 处续跑原生轨迹，仅额外付出 1 步前瞻计算且成图与原生基座完全一致。
+2. **VLM视觉审校**：关闭思维链（`disable_thinking = true`）并在单次前向（上限 `144` tokens，`Qwen3-VL-8B-Instruct` 实测 `1.47 s`）内输出压缩 JSON，一次性完成物体计数核对、偏差诊断、原子级修改指令 `instruction` 与消歧后的完整目标描述 `rewrite`。
+3. **状态转移算子**：所有触发修正的样本执行：
+   - 保方差流形浅回退：$p_0 \to p_{\text{rew}}$；
+   - `Flow Bridge`：$p_{\text{rew}} \to p_{\text{stop}}$（挂载 `LoRA`，以 `Prompt + Edit request` 联合条件引导）；
+   - 原生流形接管：$p_{\text{stop}} \to 1.0$（关闭 `LoRA`，由冻结基座在 `rewrite` 引导下独立完成剩余 `68%` 轨迹的高频细节渲染，零二次加噪重启）。
+4. `LoRA`：在单个冻结主干上原位挂载零初始化可切换 `LoRA`（`rank = 96, alpha = 32.0`，采用 $\alpha / \sqrt{r}$ 缩放），仅训练内部 Transformer 块的注意力、前馈网络与自适应调制线性层，**严格冻结 Patch 输入/输出投影头、文本条件编码支路以及末端 2 层高频解码块（**`no_tail2`**）**，希望从结构上消除网格竖纹并完整保留原生画质先验。
 
 ---
 
-## Benchmark Results (`4,033` Compositional Prompts)
+## 支持的生成基座
 
-Evaluated with frozen deterministic seeds and an independent `Qwen3-VL-8B-Instruct` judge across four standard compositional benchmarks.
-
-### Z-Image Base 6B
-
-| Benchmark (`N`) | Native | Forward Bridge | Shallow Rewind | **Reflective T2I (Ours)** | Gain (95% CI) | Fix / Damage |
-|---|---:|---:|---:|---:|---:|---:|
-| **GenEval** (`553`, Macro) | `84.35%` | `86.95%` | `88.32%` | **`88.66%`** | **`+4.31 pp`** | `27 / 2` |
-| **GenEval** (`553`, Micro) | `83.73%` | `86.44%` | `87.88%` | **`88.25%`** | **`+4.52 pp`** `[+2.71, +6.51]` | `27 / 2` |
-| **GenEval2** (`800`, Exact) | `17.88%` | `20.62%` | `20.12%` | **`22.62%`** | **`+4.75 pp`** `[+3.25, +6.38]` | `41 / 3` |
-| **GenEval++** (`280`) | `68.21%` | `74.29%` | `73.57%` | **`76.43%`** | **`+8.21 pp`** `[+4.64, +11.79]` | `25 / 2` |
-| **T2I-CompBench++** (`2,400`) | `69.33%` | `71.04%` | `72.67%` | **`72.83%`** | **`+3.50 pp`** `[+2.42, +4.54]` | `131 / 47` |
-
-### SD3.5-Large 8B
-
-| Benchmark (`N`) | Native | Forward Bridge | Shallow Rewind | **Reflective T2I (Ours)** | Gain (95% CI) | Fix / Damage |
-|---|---:|---:|---:|---:|---:|---:|
-| **GenEval** (`553`, Macro) | `76.89%` | `80.71%` | `80.16%` | **`81.08%`** | **`+4.19 pp`** | `30 / 6` |
-| **GenEval** (`553`, Micro) | `76.31%` | `80.29%` | `79.75%` | **`80.65%`** | **`+4.34 pp`** `[+2.35, +6.51]` | `30 / 6` |
-| **GenEval2** (`800`, Exact) | `11.12%` | `12.88%` | `13.00%` | **`14.25%`** | **`+3.12 pp`** `[+1.62, +4.62]` | `32 / 7` |
-| **GenEval++** (`280`) | `40.36%` | `46.07%` | `46.07%` | **`46.79%`** | **`+6.43 pp`** `[+2.14, +10.71]` | `27 / 9` |
-| **T2I-CompBench++** (`2,400`) | `61.25%` | `63.08%` | `63.54%` | **`64.71%`** | **`+3.46 pp`** `[+2.25, +4.67]` | `146 / 63` |
-
-*SenseNova-U1.5-8B-MoT `v1` results will be added upon completion of full-corpus training. Full per-category breakdowns and compute-efficiency comparisons are in [docs/evaluation.md](docs/evaluation.md).*
+| 生成基座 | 流匹配空间 | 默认配置 | 预览进度 `p₀` | 连续状态转移窗口 `[p_rew, p_stop]` | 状态修正器（`mode: "lora"`） |
+|---|---|---|---:|---:|---|
+| **Z-Image Base 6B** | 16 通道 VAE 潜空间 | [z_image.json](configs/reflective_t2i/z_image.json) | `0.24` | `[0.14, 0.32]` | `LoRA`（`r=96, α=32`，冻结首尾投影头与末 2 层） |
+| **SD3.5-Large 8B** | 16 通道 VAE 潜空间 | [sd35.json](configs/reflective_t2i/sd35.json) | `0.24` | `[0.14, 0.32]` | `LoRA`（`r=96, α=32`，冻结首尾投影头与末 2 层） |
+| **SenseNova-U1.5-8B-MoT** | 3 通道 RGB 像素空间 | [sensenova_u15.json](configs/reflective_t2i/sensenova_u15.json) | `0.36` | `[0.24, 0.46]` | `LoRA`（`r=96`，仅挂载 `GEN` 专家线性层） |
 
 ---
 
-## Quick Start
+## 快速开始
 
 ```bash
-# Train a mid-trajectory corrector
-torchrun --nproc_per_node=16 scripts/run_reflective_t2i.py train \
+# 64 卡分布式训练 Z-Image LoRA 状态修正器（1 完整 Epoch = 9,375 步，global_batch = 128）
+python scripts/launch_reflective64.py \
   --config configs/reflective_t2i/z_image.json \
-  --out ./outputs/z_image_corrector
+  --output ./outputs/z_image_lora_1ep
 
-# Run closed-loop reflective generation
+# 运行闭环自反思文生图推理
 python scripts/run_reflective_t2i.py infer \
   --config configs/reflective_t2i/z_image.json \
-  --checkpoint ./outputs/z_image_corrector/step_002500/corrector_ema.pt \
+  --checkpoint ./outputs/z_image_lora_1ep/step_009375/corrector_ema.pt \
   --observer-url http://127.0.0.1:8192/v1 \
   --prompt "a photo of a red mug to the left of two blue books" \
   --seed 42 --out ./outputs/infer_demo
@@ -94,22 +61,22 @@ python scripts/run_reflective_t2i.py infer \
 
 ---
 
-## Documentation
+## 文档导航
 
-| Document | Contents |
-|---|---|
-| [Data](docs/data.md) | 1.2M paired editing corpus, split isolation, and 4 compositional benchmarks (`4,033` prompts) |
-| [Training](docs/train.md) | Window-bounded flow bridge, shallow rewind, multi-step rollout supervision, and launch commands |
-| [Inference](docs/inference.md) | Closed-loop visual reflection, asymmetric restart projection, progressive escalation, and usage |
-| [Evaluation](docs/evaluation.md) | Per-category benchmark breakdowns and sampling-compute efficiency analysis |
+| 文档                         | 内容概览                                             |
+| -------------------------- | ------------------------------------------------ |
+| [数据与评测集](docs/data.md)     | `120 万` 成对图像编辑语料、画幅几何对齐规范与组合性评测基准                |
+| [模型训练](docs/train.md)      | `Flow Bridge`、可训练 `LoRA` 参数与冻结模块精确清单、联合条件机制与启动命令 |
+| [闭环推理](docs/inference.md)  | 预览、VLM 审校、连续状态转移与多轮闭环流程                          |
+| [实验评测](docs/evaluation.md) | 组合性基准评测协议、分项准确率、画质与伪影审计以及单卡时延显存剖析                |
 
-## Repository Structure
+## 仓库目录结构
 
 ```
-configs/reflective_t2i/           # Backbone configurations (z_image, sd35, sensenova_u15)
-docs/                             # Data, training, inference, and evaluation guides
-qwen_latent_cot/reflective_t2i/   # Core framework (core, editors, generators, observers, training)
-qwen_latent_cot/benchmarks/       # Compositional benchmark scorers
-scripts/                          # Training and inference entrypoints
-tests/                            # Unit test suite
+configs/reflective_t2i/           # 三大基座标准配置文件 (z_image, sd35, sensenova_u15)
+docs/                             # 中文技术文档（数据、训练、推理、评测）
+qwen_latent_cot/reflective_t2i/   # 核心框架实现 (core, editors, generators, observers, training)
+qwen_latent_cot/benchmarks/       # 组合性文生图基准评分器
+scripts/                          # 分布式训练、64 卡并行评测与命令行推理入口
+tests/                            # 单元测试套件
 ```

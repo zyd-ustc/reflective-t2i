@@ -1,4 +1,4 @@
-"""Window-Bounded Flow Bridge + multi-step re-anchored SOAR training state builder.
+"""Window-Bounded Flow Bridge + multi-step re-anchored rollout training state builder.
 
 Defines an exact linear flow bridge between the native source noisy manifold at `p0`
 and the native target noisy manifold at `p_stop`:
@@ -11,7 +11,7 @@ Every intermediate state satisfies noise coefficient `(1 - tau) * eps` exactly, 
 100% target manifold `b_{p_stop}` at `tau = p_stop` (eliminating source double-exposure
 remnants), and reduces identically to native velocity `S - eps` wherever `T == S`.
 
-On SOAR self-rollout steps, a detached 1..K-step Euler rollout from `a_{p0}` produces an
+On self-rollout steps, a detached 1..K-step Euler rollout from `a_{p0}` produces an
 authentic on-policy state `q_tau`, and supervises the corrector toward the exact re-anchored
 velocity `(b_{p_stop} - q_tau) / (p_stop - tau)` so mid-window drift is corrected before handoff.
 """
@@ -35,9 +35,9 @@ class RolloutConfig:
     train_max_progress: float = 0.56
     tau_margin: float = 0.04
     bridge_start_prob: float = 0.25
-    soar_rollout_prob: float = 0.20
-    soar_warmup_steps: int = 1500
-    soar_max_steps: int = 3
+    rollout_prob: float = 0.20
+    rollout_warmup_steps: int = 1500
+    rollout_max_steps: int = 3
     edit_prompt_dropout: float = 0.10
     rewind_min_progress: float | None = None
     rewind_prob: float = 0.0
@@ -82,7 +82,7 @@ def build_training_batch_step(
     rng: random.Random | None = None,
     torch_generator: torch.Generator | None = None,
 ) -> BridgeStepSample:
-    """Construct exact window-bridge or re-anchored SOAR velocity supervision for one step."""
+    """Construct exact window-bridge or re-anchored rollout velocity supervision for one step."""
     py_rng = rng or random
     geom: LinearFlowGeometry = generator_adapter.geometry
     p0 = float(config.read_progress)
@@ -91,8 +91,8 @@ def build_training_batch_step(
     if not 0.0 < p0 < p_stop < 1.0:
         raise ValueError(f"Expected 0 < read_progress ({p0}) < train_max_progress ({p_stop}) < 1")
     # Draw before inspecting action tags so FSDP ranks share forward counts.
-    u_drop, u_soar, u_start, u_tau, u_rew, u_rew_p = (py_rng.random() for _ in range(6))
-    n_steps = py_rng.randint(1, max(1, int(config.soar_max_steps)))
+    u_drop, u_rollout, u_start, u_tau, u_rew, u_rew_p = (py_rng.random() for _ in range(6))
+    n_steps = py_rng.randint(1, max(1, int(config.rollout_max_steps)))
     p_start = p0
     if config.rewind_min_progress is not None:
         low = float(config.rewind_min_progress)
@@ -135,14 +135,14 @@ def build_training_batch_step(
             v_target=v_id,
             clean_target=src,
             eps=eps,
-            stats={**meta, "branch": "dropout_identity", "progress": tau, "prompt_dropped": 1, "soar_used": 0},
+            stats={**meta, "branch": "dropout_identity", "progress": tau, "prompt_dropped": 1, "rollout_used": 0},
         )
 
     b_stop = geom.interpolate(tar, eps, p_stop)
 
-    # 2. Multi-step on-policy re-anchored SOAR self-rollout branch (endpoint-normalized, zero 1/(p_stop-tau) singularity)
-    soar_enabled = int(step) > int(config.soar_warmup_steps)
-    if soar_enabled and config.soar_rollout_prob > 0.0 and u_soar < float(config.soar_rollout_prob):
+    # 2. Multi-step on-policy re-anchored self-rollout branch (endpoint-normalized, zero 1/(p_stop-tau) singularity)
+    rollout_enabled = int(step) > int(config.rollout_warmup_steps)
+    if rollout_enabled and config.rollout_prob > 0.0 and u_rollout < float(config.rollout_prob):
         tau_lo = min(tau_hi, p_start + margin)
         tau = tau_lo + (tau_hi - tau_lo) * u_tau
         dt = (tau - p_start) / float(n_steps)
@@ -166,7 +166,7 @@ def build_training_batch_step(
             v_target=v_reanchor,
             clean_target=tar,
             eps=eps,
-            stats={**meta, "branch": "soar_reanchor", "progress": tau, "prompt_dropped": 0, "soar_used": 1, "soar_steps": n_steps},
+            stats={**meta, "branch": "rollout_reanchor", "progress": tau, "prompt_dropped": 0, "rollout_used": 1, "rollout_steps": n_steps},
             vel_loss_scale=vel_scale,
         )
 
@@ -190,5 +190,5 @@ def build_training_batch_step(
         v_target=v_bridge,
         clean_target=tar,
         eps=eps,
-        stats={**meta, "branch": branch, "progress": tau, "prompt_dropped": 0, "soar_used": 0},
+        stats={**meta, "branch": branch, "progress": tau, "prompt_dropped": 0, "rollout_used": 0},
     )

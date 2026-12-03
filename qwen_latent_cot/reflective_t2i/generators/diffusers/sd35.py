@@ -8,19 +8,15 @@ imperative blindness by routing declarative ``target_rewrite`` to CLIP-L/G while
 
 from __future__ import annotations
 
-import copy
 from dataclasses import dataclass
-import functools
 from typing import Any, Sequence
 
 from PIL import Image
 import torch
-import torch.distributed as dist
 from torch import nn
 
 from ...core.contracts import ConditionBundle, ConditionMode
 from ...core.noise_geometry import LinearFlowGeometry
-from ...editors.full_dit import FullDiTCorrector
 from ...editors.latent_lora import LatentLoRAConfig, LatentLoRACorrector
 from ..base import GeneratorAdapter
 
@@ -43,14 +39,14 @@ class SD35Config:
     max_sequence_length: int = 256
     dtype: str = "bfloat16"
     t_eps: float = 0.05
-    corrector_mode: str = "lora"  # "full_dit" | "lora"
-    keep_base_copy: bool = False
     init_weights_path: str | None = None
-    lora_rank: int = 32
-    lora_alpha: float | None = None
-    layer_scope: str | Sequence[int] = "all"
-    include_ff: bool = False
-    include_text_kv: bool = False
+    lora_rank: int = 96
+    lora_alpha: float | None = 32.0
+    use_rslora: bool = True
+    layer_scope: str | Sequence[int] = "no_tail2"
+    include_ff: bool = True
+    include_text_kv: bool = True
+    include_adaln: bool = True
 
 
 class SD35Adapter(GeneratorAdapter):
@@ -81,36 +77,35 @@ class SD35Adapter(GeneratorAdapter):
             t_eps=float(config.t_eps),
         )
 
-        self.corrector: LatentLoRACorrector | FullDiTCorrector | None = None
+        self.corrector: LatentLoRACorrector | None = None
         if attach_corrector:
-            if config.corrector_mode == "full_dit":
-                if config.keep_base_copy:
-                    corr_mod = copy.deepcopy(self.transformer).eval().requires_grad_(False)
-                    self.corrector = FullDiTCorrector(corr_mod, base_module=self.transformer)
-                else:
-                    self.transformer.train().requires_grad_(True)
-                    self.corrector = FullDiTCorrector(self.transformer, base_module=None)
+            targets = ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"]
+            excludes = ["add_q_proj", "to_add_out", "ff_context", "norm1_context"]
+            if config.include_ff:
+                targets.extend(["ff.net.0.proj", "ff.net.2"])
+            if config.include_text_kv:
+                targets.extend(["attn.add_k_proj", "attn.add_v_proj"])
             else:
-                targets = ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"]
-                excludes = ["add_q_proj", "to_add_out", "ff_context"]
-                if config.include_ff:
-                    targets.extend(["ff.net.0.proj", "ff.net.2"])
-                if config.include_text_kv:
-                    targets.extend(["attn.add_k_proj", "attn.add_v_proj"])
-                else:
-                    excludes.extend(["add_k_proj", "add_v_proj"])
-                lora_cfg = LatentLoRAConfig(
-                    adapter_name="corrector",
-                    rank=int(config.lora_rank),
-                    alpha=config.lora_alpha,
-                    layer_scope=config.layer_scope,
-                    block_prefix="transformer_blocks",
-                    include_prefixes=("transformer_blocks.",),
-                    exclude_substrings=tuple(excludes),
-                    target_suffixes=tuple(targets),
-                )
-                num_blocks = len(getattr(self.transformer, "transformer_blocks", ()))
-                self.corrector = LatentLoRACorrector(self.transformer, lora_cfg, num_blocks=num_blocks)
+                excludes.extend(["add_k_proj", "add_v_proj"])
+            if config.include_adaln:
+                targets.append("norm1.linear")
+            lora_cfg = LatentLoRAConfig(
+                adapter_name="corrector",
+                rank=int(config.lora_rank),
+                alpha=config.lora_alpha,
+                use_rslora=bool(config.use_rslora),
+                layer_scope=config.layer_scope,
+                block_prefix="transformer_blocks",
+                include_prefixes=("transformer_blocks.",),
+                exclude_substrings=tuple(excludes),
+                target_suffixes=tuple(targets),
+            )
+            num_blocks = len(getattr(self.transformer, "transformer_blocks", ()))
+            self.corrector = LatentLoRACorrector(self.transformer, lora_cfg, num_blocks=num_blocks)
+            if config.init_weights_path:
+                init_sd = torch.load(config.init_weights_path, map_location="cpu", weights_only=True)
+                self.corrector.load_state_dict_trainable(init_sd, strict=True)
+                del init_sd
 
     @classmethod
     def from_pretrained(
@@ -120,64 +115,10 @@ class SD35Adapter(GeneratorAdapter):
         device: str | torch.device = "npu:0",
         attach_corrector: bool = True,
     ) -> "SD35Adapter":
-        from diffusers import SD3Transformer2DModel, StableDiffusion3Pipeline  # type: ignore[import-not-found]
+        from diffusers import StableDiffusion3Pipeline  # type: ignore[import-not-found]
 
         dev = torch.device(device)
         dtype = torch.bfloat16 if config.dtype == "bfloat16" and dev.type != "cpu" else torch.float32
-        if attach_corrector and config.corrector_mode == "full_dit" and not config.keep_base_copy:
-            pipe = StableDiffusion3Pipeline.from_pretrained(config.model_id, transformer=None, torch_dtype=dtype)
-            pipe = pipe.to(dev)
-            use_fsdp = dist.is_initialized() and dist.get_world_size() > 1
-            rank = dist.get_rank() if use_fsdp else 0
-            if rank == 0:
-                tr = SD3Transformer2DModel.from_pretrained(
-                    config.model_id, subfolder="transformer", torch_dtype=torch.float32
-                )
-                if config.init_weights_path:
-                    init_sd = torch.load(config.init_weights_path, map_location="cpu", weights_only=True)
-                    init_sd = {
-                        k.replace("_fsdp_wrapped_module.", "").replace("_checkpoint_wrapped_module.", ""): v.float()
-                        for k, v in init_sd.items()
-                    }
-                    tr.load_state_dict(init_sd, strict=True)
-                    del init_sd
-            else:
-                tr_cfg = SD3Transformer2DModel.load_config(config.model_id, subfolder="transformer")
-                with torch.device("meta"):
-                    tr = SD3Transformer2DModel.from_config(tr_cfg)
-            if hasattr(tr, "enable_gradient_checkpointing"):
-                tr.enable_gradient_checkpointing()
-            tr.train().requires_grad_(True)
-            if use_fsdp:
-                from diffusers.models.attention import JointTransformerBlock  # type: ignore[import-not-found]
-                from torch.distributed.fsdp import (
-                    FullyShardedDataParallel as FSDP,
-                    MixedPrecision,
-                    ShardingStrategy,
-                )
-                from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
-
-                auto_wrap = functools.partial(
-                    transformer_auto_wrap_policy, transformer_layer_cls={JointTransformerBlock}
-                )
-                mp = MixedPrecision(
-                    param_dtype=dtype, reduce_dtype=torch.float32, buffer_dtype=dtype
-                )
-                tr = FSDP(
-                    tr,
-                    auto_wrap_policy=auto_wrap,
-                    mixed_precision=mp,
-                    sharding_strategy=ShardingStrategy.FULL_SHARD,
-                    device_id=dev,
-                    sync_module_states=True,
-                    param_init_fn=(lambda m: m.to_empty(device=dev, recurse=False)) if rank != 0 else None,
-                    use_orig_params=True,
-                )
-            else:
-                tr = tr.to(dev)
-            pipe.transformer = tr
-            return cls(pipe=pipe, config=config, attach_corrector=True)
-
         pipe = StableDiffusion3Pipeline.from_pretrained(config.model_id, torch_dtype=dtype)
         pipe = pipe.to(dev)
         return cls(pipe=pipe, config=config, attach_corrector=attach_corrector)
@@ -238,14 +179,15 @@ class SD35Adapter(GeneratorAdapter):
         fb = " ".join(str(feedback or "").split()).strip()
         if not fb:
             return self.encode_prompt(None)
-        if condition_mode == "feedback_only" or not original_prompt:
+        scene_orig = " ".join(str(original_prompt or target_rewrite or "").split()).strip()
+        if condition_mode == "feedback_only" or not scene_orig:
             s = f"Edit request: {fb}"
             embeds, pooled = self._encode_clip_t5(s, s)
             return ConditionBundle(raw_text=s, payload=(embeds, pooled), mode="feedback_only")
         # Route declarative scene description to CLIP-L/G (avoiding bag-of-words "remove X" backfire)
         # and full Original + Edit instruction to T5-XXL.
-        clip_text = " ".join(str(target_rewrite or original_prompt).split()).strip()
-        t5_text = f"Original: {' '.join(str(original_prompt).split()).strip()} | Edit: {fb}"
+        clip_text = " ".join(str(target_rewrite or scene_orig).split()).strip()
+        t5_text = f"Original: {scene_orig} | Edit: {fb}"
         embeds, pooled = self._encode_clip_t5(clip_text, t5_text)
         return ConditionBundle(raw_text=t5_text, payload=(embeds, pooled), mode="native_prompt_plus_feedback")
 
@@ -288,8 +230,7 @@ class SD35Adapter(GeneratorAdapter):
             pooled = pooled.expand(bsz, -1)
 
         try:
-            net = self.corrector.active_module if isinstance(self.corrector, FullDiTCorrector) else self.transformer
-            v_sd3 = net(
+            v_sd3 = self.transformer(
                 hidden_states=z.to(device=self._device, dtype=self._model_dtype),
                 timestep=timestep.to(device=self._device, dtype=self._model_dtype),
                 encoder_hidden_states=embeds.to(device=self._device, dtype=self._model_dtype),

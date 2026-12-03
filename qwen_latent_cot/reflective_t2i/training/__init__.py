@@ -1,4 +1,4 @@
-"""Model-agnostic Window-Bounded Flow Bridge losses, re-anchored SOAR rollout, dataset, and loop."""
+"""Model-agnostic Window-Bounded Flow Bridge losses, re-anchored rollout, dataset, and loop."""
 
 from .losses import (
     LossConfig,

@@ -70,33 +70,33 @@ def cleanup_distributed() -> None:
         dist.destroy_process_group()
 
 
-def _get_fsdp_module(generator_adapter):
-    mod = getattr(getattr(generator_adapter, "corrector", None), "module", None)
-    if mod is None:
-        return None
-    try:
-        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-
-        return mod if isinstance(mod, FSDP) else None
-    except Exception:
-        return None
-
-
 def _broadcast_trainable(params: list[torch.nn.Parameter]) -> None:
-    if dist.is_initialized() and dist.get_world_size() > 1:
-        for p in params:
-            dist.broadcast(p.data, src=0)
+    if not (dist.is_initialized() and dist.get_world_size() > 1 and params):
+        return
+    flat = torch.cat([p.data.reshape(-1) for p in params])
+    dist.broadcast(flat, src=0)
+    offset = 0
+    for p in params:
+        n = p.numel()
+        p.data.copy_(flat[offset : offset + n].view_as(p))
+        offset += n
 
 
 def _sync_gradients(params: list[torch.nn.Parameter]) -> None:
-    if not (dist.is_initialized() and dist.get_world_size() > 1):
+    if not (dist.is_initialized() and dist.get_world_size() > 1 and params):
         return
     world = float(dist.get_world_size())
     for p in params:
         if p.grad is None:
             p.grad = torch.zeros_like(p.data)
-        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-        p.grad.div_(world)
+    flat = torch.cat([p.grad.reshape(-1) for p in params])
+    dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+    flat.div_(world)
+    offset = 0
+    for p in params:
+        n = p.numel()
+        p.grad.copy_(flat[offset : offset + n].view_as(p))
+        offset += n
 
 
 def _partition_params_by_numel(params: list[torch.nn.Parameter], world_size: int) -> list[int]:
@@ -317,13 +317,12 @@ def train_corrector(
     if dist.is_initialized():
         dist.barrier()
 
-    fsdp_mod = _get_fsdp_module(generator_adapter)
     named_params = generator_adapter.corrector.trainable_parameters()
     params = list(named_params.values())
     ema_decay = float(train_cfg.ema_decay)
     total_trainable_numel = sum(p.numel() for p in params)
-    large_non_fsdp = fsdp_mod is None and total_trainable_numel > 500_000_000
-    use_zero1 = large_non_fsdp and dist.is_initialized() and int(world_size) > 1
+    large_trainable = total_trainable_numel > 500_000_000
+    use_zero1 = large_trainable and dist.is_initialized() and int(world_size) > 1
     if use_zero1:
         param_owners = _partition_params_by_numel(params, int(world_size))
         my_params = [p for p, owner in zip(params, param_owners) if owner == rank]
@@ -343,10 +342,10 @@ def train_corrector(
     )
     ema_state = (
         {
-            k: (p.detach().to(device="cpu", dtype=torch.float32).clone() if large_non_fsdp else p.detach().float().clone())
+            k: (p.detach().to(device="cpu", dtype=torch.float32).clone() if large_trainable else p.detach().float().clone())
             for k, p in named_params.items()
         }
-        if (ema_decay > 0.0 and (fsdp_mod is not None or rank == 0))
+        if (ema_decay > 0.0 and rank == 0)
         else None
     )
 
@@ -362,17 +361,11 @@ def train_corrector(
         )
         cursor = int(tstate.get("cursor", 0))
         epoch = int(tstate.get("epoch", 0))
-    if fsdp_mod is None:
-        _broadcast_trainable(params)
+    _broadcast_trainable(params)
 
     loss_fn = ReflectiveCorrectionLoss(train_cfg.loss)
     null_cond = generator_adapter.encode_prompt(None)
-    # Under FSDP, all ranks must share branch/SOAR forward counts to prevent HCCL all-gather deadlock.
-    py_rng = (
-        random.Random(int(train_cfg.seed) + start_step * 997)
-        if fsdp_mod is not None
-        else random.Random(int(train_cfg.seed) + 100003 * (rank + 1) + start_step * 997)
-    )
+    py_rng = random.Random(int(train_cfg.seed) + 100003 * (rank + 1) + start_step * 997)
     t_gen = torch.Generator(device=generator_adapter.device).manual_seed(int(train_cfg.seed) + rank + start_step)
 
     n_rows = len(dataset)
@@ -385,39 +378,70 @@ def train_corrector(
     log_path = out / "train.jsonl"
     last_loss = None
 
-    for step in range(start_step + 1, int(max_steps) + 1):
-        t0 = time.perf_counter()
-        lr = cosine_lr(step, int(max_steps), train_cfg)
-        if optimizer is not None:
-            for group in optimizer.param_groups:
-                group["lr"] = lr
-            optimizer.zero_grad(set_to_none=True)
-        if use_zero1:
-            for p in params:
-                p.grad = None
-        accum_loss = 0.0
-        accum_vel = 0.0
-        accum_grad = 0.0
-        accum_gratio = 0.0
-        accum_soar = 0
-        accum_drop = 0
-        last_metrics: dict[str, Any] = {}
+    from collections import deque
+    from concurrent.futures import Future, ThreadPoolExecutor
 
-        for micro_idx in range(grad_accum):
-            if cursor >= len(order):
-                epoch += 1
-                epoch_rng = random.Random(int(train_cfg.seed) * 7 + epoch + rank * 13)
-                epoch_rng.shuffle(order)
-                cursor = 0
-            sample = dataset[order[cursor]]
-            cursor += 1
+    use_prefetch = len(order) >= 8
+    pool = ThreadPoolExecutor(max_workers=2) if use_prefetch else None
+    prefetch_q: deque[Future] = deque()
 
-            sync_ctx = (
-                fsdp_mod.no_sync()
-                if (fsdp_mod is not None and micro_idx + 1 < grad_accum)
-                else contextlib.nullcontext()
-            )
-            with sync_ctx:
+    def _fetch_one(idx: int, c_after: int, e_after: int):
+        return dataset[idx], c_after, e_after
+
+    def _enqueue_next() -> None:
+        nonlocal cursor, epoch, epoch_rng
+        if cursor >= len(order):
+            epoch += 1
+            epoch_rng = random.Random(int(train_cfg.seed) * 7 + epoch + rank * 13)
+            epoch_rng.shuffle(order)
+            cursor = 0
+        idx = order[cursor]
+        cursor += 1
+        assert pool is not None
+        prefetch_q.append(pool.submit(_fetch_one, idx, cursor, epoch))
+
+    consumed_cursor = cursor
+    consumed_epoch = epoch
+
+    try:
+        if pool is not None:
+            for _ in range(min(4, max(1, int(max_steps) - start_step) * grad_accum)):
+                _enqueue_next()
+
+        for step in range(start_step + 1, int(max_steps) + 1):
+            t0 = time.perf_counter()
+            lr = cosine_lr(step, int(max_steps), train_cfg)
+            if optimizer is not None:
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
+                optimizer.zero_grad(set_to_none=True)
+            if use_zero1:
+                for p in params:
+                    p.grad = None
+            accum_loss = 0.0
+            accum_vel = 0.0
+            accum_grad = 0.0
+            accum_gratio = 0.0
+            accum_rollout = 0
+            accum_drop = 0
+            last_metrics: dict[str, Any] = {}
+
+            for micro_idx in range(grad_accum):
+                if pool is not None:
+                    sample, consumed_cursor, consumed_epoch = prefetch_q.popleft().result()
+                    rem_micro = (int(max_steps) - step) * grad_accum + (grad_accum - 1 - micro_idx)
+                    if rem_micro > len(prefetch_q):
+                        _enqueue_next()
+                else:
+                    if cursor >= len(order):
+                        epoch += 1
+                        epoch_rng = random.Random(int(train_cfg.seed) * 7 + epoch + rank * 13)
+                        epoch_rng.shuffle(order)
+                        cursor = 0
+                    sample = dataset[order[cursor]]
+                    cursor += 1
+                    consumed_cursor, consumed_epoch = cursor, epoch
+
                 loss, metrics = step_fn(
                     generator_adapter,
                     sample,
@@ -431,130 +455,95 @@ def train_corrector(
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"Non-finite loss at rank={rank} step={step}: {metrics}")
                 (loss / float(grad_accum)).backward()
-            accum_loss += float(loss.detach().item()) / float(grad_accum)
-            accum_vel += float(metrics.get("loss_vel", 0.0)) / float(grad_accum)
-            accum_grad += float(metrics.get("loss_grad", 0.0)) / float(grad_accum)
-            accum_gratio += float(metrics.get("pred_grad_ratio", 1.0)) / float(grad_accum)
-            accum_soar += int(metrics.get("soar_used", 0))
-            accum_drop += int(metrics.get("prompt_dropped", 0))
-            last_metrics = metrics
+                accum_loss += float(loss.detach().item()) / float(grad_accum)
+                accum_vel += float(metrics.get("loss_vel", 0.0)) / float(grad_accum)
+                accum_grad += float(metrics.get("loss_grad", 0.0)) / float(grad_accum)
+                accum_gratio += float(metrics.get("pred_grad_ratio", 1.0)) / float(grad_accum)
+                accum_rollout += int(metrics.get("rollout_used", 0))
+                accum_drop += int(metrics.get("prompt_dropped", 0))
+                last_metrics = metrics
 
-        if fsdp_mod is not None:
-            grad_norm = float(fsdp_mod.clip_grad_norm_(float(train_cfg.gradient_clip)))
-        elif use_zero1:
-            grad_norm = _zero1_reduce_and_clip(
-                params,
-                param_owners,
-                my_params,
-                rank=rank,
-                world_size=int(world_size),
-                max_norm=float(train_cfg.gradient_clip),
-                device=generator_adapter.device,
-            )
-        else:
-            _sync_gradients(params)
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(params, float(train_cfg.gradient_clip)))
-        if not math.isfinite(grad_norm):
-            raise RuntimeError(f"Non-finite grad_norm at rank={rank} step={step}")
-        if optimizer is not None:
-            optimizer.step()
-        if use_zero1:
-            _zero1_broadcast_weights(params, param_owners)
-        if ema_state is not None:
-            decay = min(ema_decay, (1.0 + step) / (10.0 + step))
-            with torch.no_grad():
-                for k, p in named_params.items():
-                    ema_buf = ema_state[k]
-                    src = p.detach().to(device=ema_buf.device, dtype=torch.float32)
-                    ema_buf.mul_(decay).add_(src, alpha=1.0 - decay)
-
-        # Average scalar loss across ranks for accurate rank-0 logging
-        loss_tensor = torch.tensor([accum_loss], device=generator_adapter.device, dtype=torch.float32)
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
-            loss_tensor.div_(float(dist.get_world_size()))
-        mean_loss = float(loss_tensor.item())
-        last_loss = mean_loss
-        sec = time.perf_counter() - t0
-
-        if rank == 0:
-            row = {
-                "step": step,
-                "epoch": epoch,
-                "lr": lr,
-                "loss": round(mean_loss, 6),
-                "loss_vel": round(accum_vel, 6),
-                "loss_grad": round(accum_grad, 6),
-                "pred_grad_ratio": round(accum_gratio, 4),
-                "edit_weight_ratio": round(float(last_metrics.get("edit_weight_ratio", 1.0)), 3),
-                "soar_frac": round(accum_soar / float(grad_accum), 3),
-                "drop_frac": round(accum_drop / float(grad_accum), 3),
-                "grad_norm": round(grad_norm, 5),
-                "global_batch": global_batch,
-                "seconds": round(sec, 4),
-                "samples_per_sec": round(global_batch / max(sec, 1e-4), 2),
-            }
-            with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            if step == 1 or step % max(1, int(train_cfg.log_every)) == 0 or step == int(max_steps):
-                print(
-                    f"[step {step:05d}/{int(max_steps):05d}] loss={mean_loss:.5f} "
-                    f"(vel={accum_vel:.5f} grad={accum_grad:.5f} gRatio={accum_gratio:.3f}) "
-                    f"gnorm={grad_norm:.3f} lr={lr:.2e} {row['samples_per_sec']:.1f} smp/s",
-                    flush=True,
+            if use_zero1:
+                grad_norm = _zero1_reduce_and_clip(
+                    params,
+                    param_owners,
+                    my_params,
+                    rank=rank,
+                    world_size=int(world_size),
+                    max_norm=float(train_cfg.gradient_clip),
+                    device=generator_adapter.device,
                 )
+            else:
+                _sync_gradients(params)
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(params, float(train_cfg.gradient_clip)))
+            if not math.isfinite(grad_norm):
+                raise RuntimeError(f"Non-finite grad_norm at rank={rank} step={step}")
+            if optimizer is not None:
+                optimizer.step()
+            if use_zero1:
+                _zero1_broadcast_weights(params, param_owners)
+            if ema_state is not None:
+                decay = min(ema_decay, (1.0 + step) / (10.0 + step))
+                with torch.no_grad():
+                    for k, p in named_params.items():
+                        ema_buf = ema_state[k]
+                        src = p.detach().to(device=ema_buf.device, dtype=torch.float32)
+                        ema_buf.mul_(decay).add_(src, alpha=1.0 - decay)
 
-        if step % int(train_cfg.save_every) == 0 or step == int(max_steps):
-            if fsdp_mod is not None:
-                raw_sd = generator_adapter.corrector.state_dict_trainable()
-                ema_sd = None
-                if ema_state is not None:
-                    with torch.no_grad():
-                        orig = {k: p.detach().clone() for k, p in named_params.items()}
-                        for k, p in named_params.items():
-                            p.data.copy_(ema_state[k].to(device=p.device, dtype=p.dtype))
-                    ema_sd = generator_adapter.corrector.state_dict_trainable()
-                    with torch.no_grad():
-                        for k, p in named_params.items():
-                            p.data.copy_(orig[k])
-                    del orig
-                if rank == 0:
-                    ckpt_dir = out / f"step_{step:06d}"
-                    ckpt_dir.mkdir(parents=True, exist_ok=True)
-                    torch.save(raw_sd, ckpt_dir / "corrector.pt")
-                    if ema_sd is not None:
-                        torch.save(ema_sd, ckpt_dir / "corrector_ema.pt")
-                    (ckpt_dir / "trainer_state.json").write_text(
-                        json.dumps({"cursor": cursor, "epoch": epoch}, indent=2) + "\n", encoding="utf-8"
+            # Average scalar loss across ranks for accurate rank-0 logging
+            loss_tensor = torch.tensor([accum_loss], device=generator_adapter.device, dtype=torch.float32)
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
+                loss_tensor.div_(float(dist.get_world_size()))
+            mean_loss = float(loss_tensor.item())
+            last_loss = mean_loss
+            sec = time.perf_counter() - t0
+
+            if rank == 0:
+                row = {
+                    "step": step,
+                    "epoch": consumed_epoch,
+                    "lr": lr,
+                    "loss": round(mean_loss, 6),
+                    "loss_vel": round(accum_vel, 6),
+                    "loss_grad": round(accum_grad, 6),
+                    "pred_grad_ratio": round(accum_gratio, 4),
+                    "edit_weight_ratio": round(float(last_metrics.get("edit_weight_ratio", 1.0)), 3),
+                    "rollout_frac": round(accum_rollout / float(grad_accum), 3),
+                    "drop_frac": round(accum_drop / float(grad_accum), 3),
+                    "grad_norm": round(grad_norm, 5),
+                    "global_batch": global_batch,
+                    "seconds": round(sec, 4),
+                    "samples_per_sec": round(global_batch / max(sec, 1e-4), 2),
+                }
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                if step == 1 or step % max(1, int(train_cfg.log_every)) == 0 or step == int(max_steps):
+                    print(
+                        f"[step {step:05d}/{int(max_steps):05d}] loss={mean_loss:.5f} "
+                        f"(vel={accum_vel:.5f} grad={accum_grad:.5f} gRatio={accum_gratio:.3f}) "
+                        f"gnorm={grad_norm:.3f} lr={lr:.2e} {row['samples_per_sec']:.1f} smp/s",
+                        flush=True,
                     )
-                    (ckpt_dir / "manifest.json").write_text(
-                        json.dumps({"protocol": "reflective_t2i_v1", "step": int(step), "config": config_payload or {}}, indent=2) + "\n",
-                        encoding="utf-8",
-                    )
-                    if int(train_cfg.keep_checkpoints) > 0:
-                        existing = sorted(
-                            [d for d in out.iterdir() if d.is_dir() and d.name.startswith("step_")],
-                            key=lambda p: p.name,
-                        )
-                        for old in existing[: max(0, len(existing) - int(train_cfg.keep_checkpoints))]:
-                            shutil.rmtree(old, ignore_errors=True)
-                del raw_sd, ema_sd
-                dist.barrier()
-            elif rank == 0:
+
+            if (step % int(train_cfg.save_every) == 0 or step == int(max_steps)) and rank == 0:
                 save_corrector_checkpoint(
                     out,
                     generator_adapter,
                     step,
                     config_payload or {},
-                    optimizer=None if large_non_fsdp else optimizer,
+                    optimizer=None if large_trainable else optimizer,
                     ema_state=(
                         {k: v.to(dtype=torch.bfloat16) for k, v in ema_state.items()}
-                        if (ema_state is not None and large_non_fsdp)
+                        if (ema_state is not None and large_trainable)
                         else ema_state
                     ),
-                    trainer_state={"cursor": cursor, "epoch": epoch},
+                    trainer_state={"cursor": consumed_cursor, "epoch": consumed_epoch},
                     keep_checkpoints=train_cfg.keep_checkpoints,
                 )
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     if dist.is_initialized():
         dist.barrier()

@@ -39,6 +39,7 @@ class OpenAIVLMObserver(ObserverBackend):
         timeout_seconds: float = 120.0,
         image_format: str = "JPEG",
         jpeg_quality: int = 92,
+        disable_thinking: bool = True,
         extra_body: dict[str, Any] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -48,6 +49,8 @@ class OpenAIVLMObserver(ObserverBackend):
         self.image_format = str(image_format)
         self.jpeg_quality = int(jpeg_quality)
         self.extra_body = dict(extra_body or {})
+        if disable_thinking and "chat_template_kwargs" not in self.extra_body:
+            self.extra_body["chat_template_kwargs"] = {"enable_thinking": False}
 
     def _post(self, payload: dict[str, Any]) -> str:
         url = self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"

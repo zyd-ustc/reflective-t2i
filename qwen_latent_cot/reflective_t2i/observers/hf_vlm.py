@@ -11,12 +11,20 @@ from ..core.contracts import ObserverBackend
 class LocalHFObserver(ObserverBackend):
     """Runs a local multimodal chat model deterministically (temperature=0 / greedy)."""
 
-    def __init__(self, model_path: str, *, device: str = "npu:0", dtype: str = "bfloat16") -> None:
+    def __init__(
+        self,
+        model_path: str,
+        *,
+        device: str = "npu:0",
+        dtype: str = "bfloat16",
+        disable_thinking: bool = True,
+    ) -> None:
         if str(device).startswith("npu"):
             import torch_npu  # noqa: F401
             torch.npu.set_device(device)
         self.device = torch.device(device)
         self.dtype = torch.bfloat16 if dtype == "bfloat16" and self.device.type != "cpu" else torch.float32
+        self.disable_thinking = bool(disable_thinking)
 
         from transformers import AutoModelForImageTextToText, AutoProcessor  # type: ignore[import-not-found]
 
@@ -54,7 +62,15 @@ class LocalHFObserver(ObserverBackend):
                 ],
             }
         )
-        prompt_text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        if self.disable_thinking:
+            try:
+                prompt_text = self.processor.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+                )
+            except TypeError:
+                prompt_text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        else:
+            prompt_text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = self.processor(text=[prompt_text], images=[pil_img], return_tensors="pt").to(self.device)
         gen_kwargs = {"max_new_tokens": int(max_new_tokens), "do_sample": temperature > 0.0}
         if temperature > 0.0:

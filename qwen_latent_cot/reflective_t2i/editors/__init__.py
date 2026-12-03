@@ -1,6 +1,5 @@
-"""Model-specific state correctors (switchable/token-masked LoRA & full-DiT upper bound)."""
+"""Model-specific state correctors (switchable / token-masked LoRA)."""
 
-from .full_dit import FullDiTCorrector
 from .latent_lora import (
     LatentLoRAConfig,
     LatentLoRACorrector,
@@ -10,7 +9,6 @@ from .latent_lora import (
 )
 
 __all__ = [
-    "FullDiTCorrector",
     "LatentLoRAConfig",
     "LatentLoRACorrector",
     "SwitchableLoRALinear",

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import json
+import math
 import re
 from typing import Any
 
 from PIL import Image
 
 from .contracts import EditAction, ObserverBackend, ReflectionDecision
+
+VALID_EDIT_ACTIONS: frozenset[str] = frozenset({"none", "add", "remove", "attr", "move", "other"})
 
 
 STRUCTURED_AUDIT_SYSTEM = (
@@ -31,7 +34,6 @@ STRUCTURED_AUDIT_TEMPLATE = (
     '  "action": "<none | add | remove | attr | move | other>",\n'
     '  "instruction": "<one concise single-action edit instruction or empty string if match is true>",\n'
     '  "target_rewrite": "<clean declarative target prompt describing the desired image>",\n'
-    '  "coarse_region_hint": "<coarse empty/target region hint or empty string>",\n'
     '  "confidence": <float in 0.0..1.0>\n'
     "}}\n\n"
     "Rules:\n"
@@ -44,7 +46,8 @@ COMPACT_AUDIT_TEMPLATE = (
     "Return ONLY minified JSON (no extra prose) with these exact keys:\n"
     '{{"counts":{{"<obj>":<int>}},"match":<true|false>,"action":"<none|add|remove|attr|move|other>",'
     '"instruction":"<one concise single-action edit instruction; empty if match>",'
-    '"hint":"<short region or empty>","conf":<float 0..1>}}'
+    '"rewrite":"<clean declarative target prompt describing desired image; empty if match>",'
+    '"conf":<float 0..1>}}'
 )
 
 
@@ -93,28 +96,24 @@ def classify_action(instruction: str, declared: str | None = None) -> EditAction
     return "other"
 
 
-def compile_concise_imperative(
-    instruction: str,
-    *,
-    action: str | None = None,
-    coarse_region_hint: str = "",
-) -> str:
-    """Normalize an edit instruction into a single concise sentence uniformly across all edit types."""
-    del action, coarse_region_hint
+def compile_concise_imperative(instruction: str) -> str:
+    """Normalize an edit instruction into a single concise atomic sentence."""
     text = " ".join(str(instruction or "").split()).strip()
     if not text:
         return ""
     # Take the first atomic sentence and strip generic trailing preservation boilerplate.
     first_sent = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0].strip()
     cleaned = re.sub(r"[;,.]?\s*keep\s+everything\s+else\s+unchanged\.?$", "", first_sent, flags=re.I).strip(" ,.;:")
-    return f"{cleaned}." if cleaned else ""
+    if not cleaned:
+        return ""
+    return f"{cleaned}."
 
 
 @dataclass
 class ReflectionPolicyConfig:
     confidence_threshold: float = 0.75
-    compact_schema: bool = False
-    max_new_tokens: int = 384
+    compact_schema: bool = True
+    max_new_tokens: int = 144
     temperature: float = 0.0
 
 
@@ -131,7 +130,7 @@ class ReflectionPolicy:
         original_prompt: str,
     ) -> ReflectionDecision:
         audit_tmpl = COMPACT_AUDIT_TEMPLATE if self.config.compact_schema else STRUCTURED_AUDIT_TEMPLATE
-        audit_max_tok = min(int(self.config.max_new_tokens), 128) if self.config.compact_schema else int(self.config.max_new_tokens)
+        audit_max_tok = min(int(self.config.max_new_tokens), 144) if self.config.compact_schema else int(self.config.max_new_tokens)
         raw_text = observer.query_image(
             preview_image,
             audit_tmpl.format(prompt=original_prompt),
@@ -149,39 +148,114 @@ class ReflectionPolicy:
                 raw={"audit_raw": raw_text},
             )
 
-        matched = bool(parsed.get("match", True))
-        instruction = " ".join(str(parsed.get("instruction") or "").split()).strip()
-        target_rewrite = " ".join(str(parsed.get("target_rewrite") or original_prompt).split()).strip()
-        coarse_hint = " ".join(str(parsed.get("coarse_region_hint") or parsed.get("hint") or "").split()).strip()
-        try:
-            confidence = float(parsed.get("confidence", parsed.get("conf", 1.0)))
-        except (TypeError, ValueError):
-            confidence = 0.0
-        action = classify_action(instruction, parsed.get("action"))
+        raw_payload = {"audit": parsed, "audit_raw": raw_text}
         obs_payload = parsed.get("observed_objects") if "observed_objects" in parsed else parsed.get("counts", {})
         obs_summary = json.dumps(obs_payload, ensure_ascii=False)
 
-        if matched or not instruction or action == "none":
+        raw_match = parsed.get("match")
+        if "match" not in parsed or not isinstance(raw_match, bool):
+            return ReflectionDecision(
+                outcome="gated_noop",
+                action="none",
+                confidence=0.0,
+                gated_by="invalid_match",
+                observed_summary=obs_summary,
+                raw=raw_payload,
+            )
+
+        raw_action = parsed.get("action")
+        if not isinstance(raw_action, str) or raw_action.strip().lower() not in VALID_EDIT_ACTIONS:
+            return ReflectionDecision(
+                outcome="gated_noop",
+                action="none",
+                confidence=0.0,
+                gated_by="invalid_action",
+                observed_summary=obs_summary,
+                raw=raw_payload,
+            )
+        declared_action = raw_action.strip().lower()
+
+        has_conf = ("confidence" in parsed) or ("conf" in parsed)
+        raw_conf = parsed["confidence"] if "confidence" in parsed else parsed.get("conf")
+        if not has_conf or isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+            return ReflectionDecision(
+                outcome="gated_noop",
+                action="none",
+                confidence=0.0,
+                gated_by="invalid_confidence",
+                observed_summary=obs_summary,
+                raw=raw_payload,
+            )
+        confidence = float(raw_conf)
+        if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+            return ReflectionDecision(
+                outcome="gated_noop",
+                action="none",
+                confidence=0.0,
+                gated_by="invalid_confidence",
+                observed_summary=obs_summary,
+                raw=raw_payload,
+            )
+
+        raw_instr = parsed.get("instruction")
+        if raw_instr is not None and not isinstance(raw_instr, str):
+            return ReflectionDecision(
+                outcome="gated_noop",
+                action="none",
+                confidence=confidence,
+                gated_by="invalid_instruction",
+                observed_summary=obs_summary,
+                raw=raw_payload,
+            )
+        instruction = " ".join((raw_instr or "").split()).strip()
+        target_rewrite = " ".join(
+            str(parsed.get("target_rewrite") or parsed.get("rewrite") or original_prompt).split()
+        ).strip()
+
+        if raw_match is True:
             return ReflectionDecision(
                 outcome="satisfied",
                 action="none",
                 instruction="",
                 target_rewrite=target_rewrite,
-                coarse_region_hint="",
                 confidence=confidence,
                 observed_summary=obs_summary,
-                raw={"audit": parsed, "audit_raw": raw_text},
+                raw=raw_payload,
             )
 
+        if not instruction:
+            return ReflectionDecision(
+                outcome="gated_noop",
+                action="none",
+                instruction="",
+                target_rewrite=target_rewrite,
+                confidence=confidence,
+                gated_by="missing_instruction",
+                observed_summary=obs_summary,
+                raw=raw_payload,
+            )
+        if declared_action == "none":
+            return ReflectionDecision(
+                outcome="gated_noop",
+                action="none",
+                instruction="",
+                target_rewrite=target_rewrite,
+                confidence=confidence,
+                gated_by="contradictory_action",
+                gated_instruction=instruction,
+                observed_summary=obs_summary,
+                raw=raw_payload,
+            )
+
+        action = classify_action(instruction, declared_action)
         decision = ReflectionDecision(
             outcome="edit",
             action=action,
             instruction=instruction,
             target_rewrite=target_rewrite,
-            coarse_region_hint=coarse_hint,
             confidence=confidence,
             observed_summary=obs_summary,
-            raw={"audit": parsed, "audit_raw": raw_text},
+            raw=raw_payload,
         )
         if confidence < self.config.confidence_threshold:
             return replace(

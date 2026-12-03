@@ -225,7 +225,6 @@ def cmd_run(args: argparse.Namespace) -> None:
                 action=str(dec_raw.get("action", "other")),
                 instruction=str(dec_raw["instruction"]),
                 target_rewrite=str(dec_raw.get("target_rewrite") or prompt),
-                coarse_region_hint=str(dec_raw.get("coarse_region_hint") or ""),
                 confidence=float(dec_raw.get("confidence", 0.95)),
             )
 
@@ -516,7 +515,7 @@ def cmd_score(args: argparse.Namespace) -> None:
                 "- preservation: integer 1-10 (10=all other prompt elements preserved cleanly, 1=severely distorted)\n"
                 "- note: brief 1-sentence reason"
             )
-            raw = observer.query(pil_im, judge_prompt, max_new_tokens=160)
+            raw = observer.query_image(pil_im, judge_prompt, max_new_tokens=160)
             parsed = _extract_json(raw)
             vlm_scores[arm_key] = parsed
             if arm_key in metrics:

@@ -1,8 +1,0 @@
---- a/src/sensenova_u1/models/neo_unify/modeling_qwen3.py
-+++ b/src/sensenova_u1/models/neo_unify/modeling_qwen3.py
-@@ -166,7 +166,7 @@ def create_block_causal_mask(index: torch.Tensor):
-     arange = torch.arange(L, device=index.device)
-     mask = (idx_j == idx_i) | (arange.unsqueeze(0) <= arange.unsqueeze(1))
- 
--    return torch.where(mask[None, None, :, :] > 0, torch.tensor(0.0), torch.tensor(float('-inf')))
-+    return torch.zeros((1, 1, L, L), device=index.device, dtype=torch.float32).masked_fill(~mask[None, None], float('-inf'))

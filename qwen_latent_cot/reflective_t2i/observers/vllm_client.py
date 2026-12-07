@@ -7,7 +7,7 @@ import io
 import json
 import os
 import urllib.request
-from typing import Any
+from typing import Any, Sequence
 
 from PIL import Image
 
@@ -65,7 +65,7 @@ class OpenAIVLMObserver(ObserverBackend):
 
     def query_images(
         self,
-        images: list[Image.Image],
+        images: Sequence[Image.Image],
         prompt: str,
         *,
         system_prompt: str | None = None,
@@ -75,17 +75,42 @@ class OpenAIVLMObserver(ObserverBackend):
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        content: list[dict[str, Any]] = [
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": _pil_to_data_url(
-                        img, fmt=self.image_format, jpeg_quality=self.jpeg_quality
-                    )
-                },
-            }
-            for img in images
-        ]
+        content: list[dict[str, Any]] = []
+        if len(images) == 2:
+            content.extend(
+                [
+                    {"type": "text", "text": "Image A:"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": _pil_to_data_url(
+                                images[0], fmt=self.image_format, jpeg_quality=self.jpeg_quality
+                            )
+                        },
+                    },
+                    {"type": "text", "text": "Image B:"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": _pil_to_data_url(
+                                images[1], fmt=self.image_format, jpeg_quality=self.jpeg_quality
+                            )
+                        },
+                    },
+                ]
+            )
+        else:
+            for img in images:
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": _pil_to_data_url(
+                                img, fmt=self.image_format, jpeg_quality=self.jpeg_quality
+                            )
+                        },
+                    }
+                )
         content.append({"type": "text", "text": prompt})
         messages.append({"role": "user", "content": content})
         return self._post(

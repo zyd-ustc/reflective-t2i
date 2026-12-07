@@ -95,7 +95,12 @@ class SwitchableLoRALinear(nn.Module):
         update = F.linear(F.linear(x, a), b) * self.scalings[name]
         if self._token_mask_ctx is not None:
             mask = self._token_mask_ctx.mask
-            if mask is not None and update.ndim == 3 and tuple(mask.shape[:2]) == tuple(update.shape[:2]):
+            if mask is not None:
+                if update.ndim != 3 or tuple(mask.shape[:2]) != tuple(update.shape[:2]):
+                    raise RuntimeError(
+                        f"TokenMaskContext active mask shape {tuple(mask.shape)} is incompatible with "
+                        f"LoRA output shape {tuple(update.shape)}; refusing silent unmasked bypass."
+                    )
                 update = update * mask.to(device=update.device, dtype=update.dtype)
         return out + update
 

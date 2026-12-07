@@ -1,9 +1,11 @@
 """Stable Diffusion 3.5 Large (8B dual-stream MMDiT) GeneratorAdapter.
 
-Strictly isolates LoRA updates to the MMDiT image stream (``attn.to_q/k/v/to_out.0``,
-excluding text-stream ``add_*`` and ``ff_context``), and solves CLIP bag-of-words
-imperative blindness by routing declarative ``target_rewrite`` to CLIP-L/G while routing
-``Original | Edit`` to T5-XXL under ``native_prompt_plus_feedback``.
+Wraps MMDiT image-stream projections (``attn.to_q/k/v/to_out.0`` and optional ``ff``) plus
+optional cross-modal text K/V projections (``attn.add_k_proj/add_v_proj`` when
+``include_text_kv=True``), while strictly freezing text queries/outputs (``add_q_proj``,
+``to_add_out``, ``ff_context``, ``norm1_context``), ``adaLN`` modulation, and tail blocks.
+Routes declarative target scene descriptions to CLIP-L/G and ``Prompt: <scene> | Edit: <fb>``
+to T5-XXL under ``native_prompt_plus_feedback``.
 """
 
 from __future__ import annotations
@@ -19,15 +21,6 @@ from ...core.contracts import ConditionBundle, ConditionMode
 from ...core.noise_geometry import LinearFlowGeometry
 from ...editors.latent_lora import LatentLoRAConfig, LatentLoRACorrector
 from ..base import GeneratorAdapter
-
-
-# Calibrated offline from 64 held-out validation images encoded through the frozen SD3.5-Large VAE (CV = 0.2816).
-SD35_NATIVE_LATENT_STD: tuple[float, ...] = (
-    0.4470, 0.3906, 0.6828, 0.9589,
-    0.5135, 0.6814, 0.6707, 0.7344,
-    0.6493, 0.4576, 0.5888, 0.4543,
-    0.5527, 0.6977, 0.6643, 0.7427,
-)
 
 
 @dataclass
@@ -46,11 +39,11 @@ class SD35Config:
     layer_scope: str | Sequence[int] = "no_tail2"
     include_ff: bool = True
     include_text_kv: bool = True
-    include_adaln: bool = True
+    include_adaln: bool = False
 
 
 class SD35Adapter(GeneratorAdapter):
-    """Frozen Diffusers SD3.5-Large MMDiT with strict image-stream-only LoRA corrector."""
+    """Frozen Diffusers SD3.5-Large MMDiT with switchable LoRA corrector."""
 
     def __init__(
         self,
@@ -101,7 +94,11 @@ class SD35Adapter(GeneratorAdapter):
                 target_suffixes=tuple(targets),
             )
             num_blocks = len(getattr(self.transformer, "transformer_blocks", ()))
-            self.corrector = LatentLoRACorrector(self.transformer, lora_cfg, num_blocks=num_blocks)
+            self.corrector = LatentLoRACorrector(
+                self.transformer,
+                lora_cfg,
+                num_blocks=num_blocks,
+            )
             if config.init_weights_path:
                 init_sd = torch.load(config.init_weights_path, map_location="cpu", weights_only=True)
                 self.corrector.load_state_dict_trainable(init_sd, strict=True)
@@ -149,7 +146,11 @@ class SD35Adapter(GeneratorAdapter):
         )
 
     @torch.no_grad()
-    def _encode_clip_t5(self, clip_text: str, t5_text: str) -> tuple[torch.Tensor, torch.Tensor]:
+    def _encode_clip_t5(
+        self,
+        clip_text: str | list[str],
+        t5_text: str | list[str],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         prompt_embeds, _, pooled_embeds, _ = self.pipe.encode_prompt(
             prompt=clip_text,
             prompt_2=clip_text,
@@ -168,6 +169,18 @@ class SD35Adapter(GeneratorAdapter):
         return ConditionBundle(raw_text=text, payload=(embeds, pooled), mode="sd35")
 
     @torch.no_grad()
+    def encode_prompts_batch(self, texts: Sequence[str | None]) -> ConditionBundle:
+        items = ["" if t is None else str(t) for t in texts]
+        if not items:
+            raise ValueError("encode_prompts_batch requires at least one prompt")
+        embeds, pooled = self._encode_clip_t5(
+            items if len(items) > 1 else items[0],
+            items if len(items) > 1 else items[0],
+        )
+        raw = texts[0] if len(texts) == 1 else " | ".join(items)
+        return ConditionBundle(raw_text=raw, payload=(embeds, pooled), mode="sd35")
+
+    @torch.no_grad()
     def encode_edit_condition(
         self,
         *,
@@ -179,17 +192,54 @@ class SD35Adapter(GeneratorAdapter):
         fb = " ".join(str(feedback or "").split()).strip()
         if not fb:
             return self.encode_prompt(None)
-        scene_orig = " ".join(str(original_prompt or target_rewrite or "").split()).strip()
-        if condition_mode == "feedback_only" or not scene_orig:
+        scene = " ".join(str(target_rewrite or original_prompt or "").split()).strip()
+        if condition_mode == "feedback_only" or not scene:
             s = f"Edit request: {fb}"
             embeds, pooled = self._encode_clip_t5(s, s)
             return ConditionBundle(raw_text=s, payload=(embeds, pooled), mode="feedback_only")
-        # Route declarative scene description to CLIP-L/G (avoiding bag-of-words "remove X" backfire)
-        # and full Original + Edit instruction to T5-XXL.
-        clip_text = " ".join(str(target_rewrite or scene_orig).split()).strip()
-        t5_text = f"Original: {scene_orig} | Edit: {fb}"
-        embeds, pooled = self._encode_clip_t5(clip_text, t5_text)
+        t5_text = f"Prompt: {scene} | Edit: {fb}"
+        embeds, pooled = self._encode_clip_t5(scene, t5_text)
         return ConditionBundle(raw_text=t5_text, payload=(embeds, pooled), mode="native_prompt_plus_feedback")
+
+    @torch.no_grad()
+    def encode_edit_conditions_batch(
+        self,
+        *,
+        feedbacks: Sequence[str],
+        original_prompts: Sequence[str | None] | None = None,
+        target_rewrites: Sequence[str | None] | None = None,
+        condition_mode: ConditionMode = "native_prompt_plus_feedback",
+    ) -> ConditionBundle:
+        n = len(feedbacks)
+        if n == 0:
+            raise ValueError("encode_edit_conditions_batch requires at least one item")
+        if n == 1:
+            return self.encode_edit_condition(
+                feedback=feedbacks[0],
+                original_prompt=original_prompts[0] if original_prompts else None,
+                target_rewrite=target_rewrites[0] if target_rewrites else None,
+                condition_mode=condition_mode,
+            )
+        origs = list(original_prompts) if original_prompts is not None else [None] * n
+        rews = list(target_rewrites) if target_rewrites is not None else [None] * n
+        clip_texts: list[str] = []
+        t5_texts: list[str] = []
+        for fb_raw, orig_raw, rew_raw in zip(feedbacks, origs, rews):
+            fb = " ".join(str(fb_raw or "").split()).strip()
+            if not fb:
+                clip_texts.append("")
+                t5_texts.append("")
+                continue
+            scene = " ".join(str(rew_raw or orig_raw or "").split()).strip()
+            if condition_mode == "feedback_only" or not scene:
+                s = f"Edit request: {fb}"
+                clip_texts.append(s)
+                t5_texts.append(s)
+            else:
+                clip_texts.append(scene)
+                t5_texts.append(f"Prompt: {scene} | Edit: {fb}")
+        embeds, pooled = self._encode_clip_t5(clip_texts, t5_texts)
+        return ConditionBundle(raw_text=" | ".join(t5_texts), payload=(embeds, pooled), mode=condition_mode)
 
     @torch.no_grad()
     def encode_clean(self, rgb_minus1_1: torch.Tensor) -> torch.Tensor:
@@ -232,7 +282,7 @@ class SD35Adapter(GeneratorAdapter):
         try:
             v_sd3 = self.transformer(
                 hidden_states=z.to(device=self._device, dtype=self._model_dtype),
-                timestep=timestep.to(device=self._device, dtype=self._model_dtype),
+                timestep=timestep.to(device=self._device, dtype=torch.float32),
                 encoder_hidden_states=embeds.to(device=self._device, dtype=self._model_dtype),
                 pooled_projections=pooled.to(device=self._device, dtype=self._model_dtype),
                 return_dict=False,

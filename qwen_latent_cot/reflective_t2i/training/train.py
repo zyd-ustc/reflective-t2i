@@ -23,17 +23,21 @@ from .rollout import RolloutConfig, build_training_batch_step
 
 @dataclass
 class TrainConfig:
-    lr: float = 3e-5
-    lr_final: float = 5e-6
+    lr: float = 1.5e-4
+    lr_final: float = 1.5e-5
     warmup_steps: int = 200
-    weight_decay: float = 0.0
+    weight_decay: float = 0.01
     betas: tuple[float, float] = (0.9, 0.95)
-    ema_decay: float = 0.0
+    ema_decay: float = 0.999
     gradient_clip: float = 1.0
-    grad_accum: int = 1
+    grad_accum: int = 2
+    micro_batch_size: int = 2
+    offload_vae_when_preencoded: bool = True
     condition_mode: ConditionMode = "native_prompt_plus_feedback"
-    save_every: int = 500
-    keep_checkpoints: int = 4
+    short_target_prompt_prob: float = 0.5
+    require_scene_in_cond: bool = True
+    save_every: int = 1000
+    keep_checkpoints: int = 5
     log_every: int = 10
     seed: int = 31
     rollout: RolloutConfig = field(default_factory=RolloutConfig)
@@ -161,6 +165,20 @@ def cosine_lr(step: int, total_steps: int, cfg: TrainConfig) -> float:
     return lo + (hi - lo) * 0.5 * (1.0 + math.cos(math.pi * prog))
 
 
+def _collate_samples(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Collate `micro_batch_size` dataset items while preserving exact single-dict format for B=1."""
+    if len(items) == 1:
+        return items[0]
+    first = items[0]
+    out: dict[str, Any] = {}
+    for key in ("source_latent", "target_latent", "source_rgb", "target_rgb", "valid"):
+        if key in first and first[key] is not None:
+            out[key] = torch.stack([it[key] for it in items], dim=0)
+    for key in ("uid", "edit_instruction", "original_prompt", "target_caption", "short_target_prompt", "semantic_task"):
+        out[key] = [str(it.get(key) or "") for it in items]
+    return out
+
+
 def training_step(
     generator_adapter,
     sample: dict[str, Any],
@@ -170,30 +188,100 @@ def training_step(
     step: int = 1,
     null_cond=None,
     rng: random.Random | None = None,
+    branch_rng: random.Random | None = None,
+    force_rollout: bool | None = None,
+    rollout_steps_override: int | None = None,
     torch_generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Run one generator-agnostic forward + loss step for any GeneratorAdapter."""
+    """Run one generator-agnostic forward + loss step for any GeneratorAdapter (B >= 1, online or pre-encoded)."""
     dev = generator_adapter.device
-    src_rgb = sample["source_rgb"]
-    tar_rgb = sample["target_rgb"]
     valid = sample.get("valid")
-    if src_rgb.ndim == 3:
-        src_rgb = src_rgb.unsqueeze(0)
-        tar_rgb = tar_rgb.unsqueeze(0)
-        if valid is not None and valid.ndim == 3:
-            valid = valid.unsqueeze(0)
+    has_preencoded = ("source_latent" in sample) and ("target_latent" in sample)
 
     with torch.no_grad():
-        source_clean = generator_adapter.encode_clean(src_rgb.to(dev))
-        target_clean = generator_adapter.encode_clean(tar_rgb.to(dev))
-        edit_cond = generator_adapter.encode_edit_condition(
-            feedback=sample["edit_instruction"],
-            original_prompt=sample.get("original_prompt") or None,
-            target_rewrite=sample.get("target_caption") or None,
-            condition_mode=train_cfg.condition_mode,
-        )
+        if has_preencoded:
+            src_lat = sample["source_latent"]
+            tar_lat = sample["target_latent"]
+            if src_lat.ndim == 3:
+                src_lat = src_lat.unsqueeze(0)
+                tar_lat = tar_lat.unsqueeze(0)
+                if valid is not None and valid.ndim == 3:
+                    valid = valid.unsqueeze(0)
+            source_clean = src_lat.to(device=dev, dtype=torch.float32)
+            target_clean = tar_lat.to(device=dev, dtype=torch.float32)
+        else:
+            src_rgb = sample["source_rgb"]
+            tar_rgb = sample["target_rgb"]
+            if src_rgb.ndim == 3:
+                src_rgb = src_rgb.unsqueeze(0)
+                tar_rgb = tar_rgb.unsqueeze(0)
+                if valid is not None and valid.ndim == 3:
+                    valid = valid.unsqueeze(0)
+            source_clean = generator_adapter.encode_clean(src_rgb.to(dev))
+            target_clean = generator_adapter.encode_clean(tar_rgb.to(dev))
+
+        bsz = int(source_clean.shape[0])
+        is_batched_text = isinstance(sample["edit_instruction"], (list, tuple))
+        mix_prob = float(train_cfg.short_target_prompt_prob)
+
         if null_cond is None:
             null_cond = generator_adapter.encode_prompt(None)
+
+        if not is_batched_text:
+            orig_text = sample.get("original_prompt") or None
+            full_target_text = sample.get("target_caption") or None
+            short_target_text = sample.get("short_target_prompt") or None
+            use_short = (
+                bool(short_target_text)
+                and mix_prob > 0.0
+                and ((rng.random() if rng is not None else random.random()) < mix_prob)
+            )
+            target_text = short_target_text if use_short else (full_target_text or short_target_text)
+            if train_cfg.require_scene_in_cond and train_cfg.condition_mode == "native_prompt_plus_feedback":
+                if not (target_text or orig_text):
+                    raise ValueError(
+                        f"Missing scene prompt (target_caption/short_target_prompt/original_prompt) for uid={sample.get('uid', '')}"
+                    )
+            edit_cond = generator_adapter.encode_edit_condition(
+                feedback=sample["edit_instruction"],
+                original_prompt=orig_text,
+                target_rewrite=target_text,
+                condition_mode=train_cfg.condition_mode,
+            )
+            used_short_cnt = int(use_short)
+        else:
+            feedbacks = [str(x) for x in sample["edit_instruction"]]
+            orig_raw = list(sample.get("original_prompt") or [""] * bsz)
+            full_raw = list(sample.get("target_caption") or [""] * bsz)
+            short_raw = list(sample.get("short_target_prompt") or [""] * bsz)
+            uids_raw = list(sample.get("uid") or [""] * bsz)
+            orig_list: list[str | None] = []
+            target_list: list[str | None] = []
+            used_short_cnt = 0
+            for i in range(bsz):
+                orig_i = orig_raw[i] or None
+                full_i = full_raw[i] or None
+                short_i = short_raw[i] or None
+                use_s = (
+                    bool(short_i)
+                    and mix_prob > 0.0
+                    and ((rng.random() if rng is not None else random.random()) < mix_prob)
+                )
+                tar_i = short_i if use_s else (full_i or short_i)
+                if train_cfg.require_scene_in_cond and train_cfg.condition_mode == "native_prompt_plus_feedback":
+                    if not (tar_i or orig_i):
+                        raise ValueError(
+                            f"Missing scene prompt (target_caption/short_target_prompt/original_prompt) for uid={uids_raw[i]}"
+                        )
+                orig_list.append(orig_i)
+                target_list.append(tar_i)
+                used_short_cnt += int(use_s)
+            edit_cond = generator_adapter.encode_edit_conditions_batch(
+                feedbacks=feedbacks,
+                original_prompts=orig_list,
+                target_rewrites=target_list,
+                condition_mode=train_cfg.condition_mode,
+            )
 
     batch = build_training_batch_step(
         generator_adapter,
@@ -204,18 +292,21 @@ def training_step(
         train_cfg.rollout,
         step=step,
         rng=rng,
+        branch_rng=branch_rng,
+        force_rollout=force_rollout,
+        rollout_steps_override=rollout_steps_override,
         torch_generator=torch_generator,
-        semantic_task=sample.get("semantic_task", ""),
     )
 
-    predicted_v = generator_adapter.predict_v_clean(batch.state, batch.progress, batch.active_cond, use_corrector=True)
+    predicted_v = generator_adapter.predict_v_clean(
+        batch.state,
+        batch.progress,
+        batch.active_cond,
+        use_corrector=True,
+    )
     loss, l_stats = loss_fn(
         predicted_v,
         batch.v_target,
-        state=batch.state,
-        progress=batch.progress,
-        stop_progress=batch.stop_progress,
-        eps=batch.eps,
         target_clean=batch.clean_target,
         source_clean=source_clean,
         valid=valid,
@@ -226,6 +317,8 @@ def training_step(
         "loss": float(loss.detach().item()),
         **batch.stats,
         **l_stats,
+        "used_short_prompt": used_short_cnt,
+        "batch_size": bsz,
         "uid": sample.get("uid", ""),
         "semantic_task": sample.get("semantic_task", ""),
     }
@@ -365,6 +458,19 @@ def train_corrector(
 
     loss_fn = ReflectiveCorrectionLoss(train_cfg.loss)
     null_cond = generator_adapter.encode_prompt(None)
+    if (
+        bool(train_cfg.offload_vae_when_preencoded)
+        and bool(getattr(dataset, "stats", {}).get("preencoded", False))
+        and hasattr(generator_adapter, "vae")
+        and getattr(generator_adapter, "vae", None) is not None
+    ):
+        generator_adapter.vae.to("cpu")
+        dev_str = str(generator_adapter.device)
+        if dev_str.startswith("npu") and hasattr(torch, "npu"):
+            torch.npu.empty_cache()
+        elif dev_str.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     py_rng = random.Random(int(train_cfg.seed) + 100003 * (rank + 1) + start_step * 997)
     t_gen = torch.Generator(device=generator_adapter.device).manual_seed(int(train_cfg.seed) + rank + start_step)
 
@@ -374,7 +480,9 @@ def train_corrector(
     epoch_rng.shuffle(order)
 
     grad_accum = max(1, int(train_cfg.grad_accum))
-    global_batch = max(1, int(world_size)) * grad_accum
+    micro_bsz = max(1, int(train_cfg.micro_batch_size))
+    local_batch_samples = float(grad_accum * micro_bsz)
+    global_batch = max(1, int(world_size)) * grad_accum * micro_bsz
     log_path = out / "train.jsonl"
     last_loss = None
 
@@ -385,10 +493,7 @@ def train_corrector(
     pool = ThreadPoolExecutor(max_workers=2) if use_prefetch else None
     prefetch_q: deque[Future] = deque()
 
-    def _fetch_one(idx: int, c_after: int, e_after: int):
-        return dataset[idx], c_after, e_after
-
-    def _enqueue_next() -> None:
+    def _next_index() -> tuple[int, int, int]:
         nonlocal cursor, epoch, epoch_rng
         if cursor >= len(order):
             epoch += 1
@@ -397,15 +502,35 @@ def train_corrector(
             cursor = 0
         idx = order[cursor]
         cursor += 1
+        return idx, cursor, epoch
+
+    def _fetch_one(idx: int, c_after: int, e_after: int):
+        # Retry locally on rejected aspect-ratio or corrupt image so 1 bad pair never skips a 64-NPU step.
+        # Use a large prime stride instead of c_after + retry to avoid duplicating immediately upcoming samples.
+        n_ord = len(order)
+        stride = 7919 if (n_ord % 7919) != 0 else 104729
+        last_exc: Exception | None = None
+        for retry in range(16):
+            cand = idx if retry == 0 else order[(c_after + stride * retry) % n_ord]
+            try:
+                return dataset[cand], c_after, e_after, retry
+            except (ValueError, OSError) as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    def _enqueue_next() -> None:
+        idx, c_after, e_after = _next_index()
         assert pool is not None
-        prefetch_q.append(pool.submit(_fetch_one, idx, cursor, epoch))
+        prefetch_q.append(pool.submit(_fetch_one, idx, c_after, e_after))
 
     consumed_cursor = cursor
     consumed_epoch = epoch
 
     try:
         if pool is not None:
-            for _ in range(min(4, max(1, int(max_steps) - start_step) * grad_accum)):
+            init_prefetch = min(max(4, micro_bsz * 2), max(1, int(max_steps) - start_step) * grad_accum * micro_bsz)
+            for _ in range(init_prefetch):
                 _enqueue_next()
 
         for step in range(start_step + 1, int(max_steps) + 1):
@@ -420,48 +545,138 @@ def train_corrector(
                     p.grad = None
             accum_loss = 0.0
             accum_vel = 0.0
-            accum_grad = 0.0
-            accum_gratio = 0.0
+            accum_edit_w = 0.0
             accum_rollout = 0
             accum_drop = 0
-            last_metrics: dict[str, Any] = {}
+            accum_short = 0
+            bridge_vel_sum = 0.0
+            bridge_cnt = 0.0
+            rollout_vel_sum = 0.0
+            rollout_cnt = 0.0
+            drop_vel_sum = 0.0
+            drop_cnt = 0.0
+            bad_pair_retries = 0.0
+            local_ok = 1
+            step_err = ""
+
+            # Step-level balanced rollout scheduler: keeps exact marginal rollout_prob while guaranteeing
+            # at most ceil(rollout_prob * grad_accum) rollout micro-batches per step (never 100%-rollout
+            # shock steps when rollout_prob * grad_accum < 1.0) and identical rollout forward counts across ranks.
+            step_rng = random.Random(int(train_cfg.seed) * 1009 + step * 37)
+            roll_prob = max(0.0, min(1.0, float(train_cfg.rollout.rollout_prob)))
+            exp_roll = roll_prob * float(grad_accum)
+            k_base = int(math.floor(exp_roll))
+            k_roll = min(grad_accum, k_base + (1 if step_rng.random() < (exp_roll - k_base) else 0))
+            rollout_slots = set(step_rng.sample(range(grad_accum), k_roll)) if k_roll > 0 else set()
+            rollout_step_counts = {
+                slot: step_rng.randint(1, max(1, int(train_cfg.rollout.rollout_max_steps)))
+                for slot in rollout_slots
+            }
 
             for micro_idx in range(grad_accum):
-                if pool is not None:
-                    sample, consumed_cursor, consumed_epoch = prefetch_q.popleft().result()
-                    rem_micro = (int(max_steps) - step) * grad_accum + (grad_accum - 1 - micro_idx)
-                    if rem_micro > len(prefetch_q):
-                        _enqueue_next()
-                else:
-                    if cursor >= len(order):
-                        epoch += 1
-                        epoch_rng = random.Random(int(train_cfg.seed) * 7 + epoch + rank * 13)
-                        epoch_rng.shuffle(order)
-                        cursor = 0
-                    sample = dataset[order[cursor]]
-                    cursor += 1
-                    consumed_cursor, consumed_epoch = cursor, epoch
+                branch_rng = random.Random(int(train_cfg.seed) * 1009 + step * 37 + micro_idx)
+                micro_force_rollout = micro_idx in rollout_slots
+                micro_rollout_steps = rollout_step_counts.get(micro_idx)
+                try:
+                    micro_items: list[dict[str, Any]] = []
+                    for item_idx in range(micro_bsz):
+                        if pool is not None:
+                            item, consumed_cursor, consumed_epoch, retries = prefetch_q.popleft().result()
+                            rem_items = (
+                                (int(max_steps) - step) * grad_accum * micro_bsz
+                                + (grad_accum - 1 - micro_idx) * micro_bsz
+                                + (micro_bsz - 1 - item_idx)
+                            )
+                            if rem_items > len(prefetch_q):
+                                _enqueue_next()
+                        else:
+                            idx, c_after, e_after = _next_index()
+                            item, consumed_cursor, consumed_epoch, retries = _fetch_one(idx, c_after, e_after)
+                        bad_pair_retries += float(retries)
+                        micro_items.append(item)
+                    sample = _collate_samples(micro_items)
 
-                loss, metrics = step_fn(
-                    generator_adapter,
-                    sample,
-                    loss_fn,
-                    train_cfg,
-                    step=step,
-                    null_cond=null_cond,
-                    rng=py_rng,
-                    torch_generator=t_gen,
-                )
-                if not torch.isfinite(loss):
-                    raise RuntimeError(f"Non-finite loss at rank={rank} step={step}: {metrics}")
-                (loss / float(grad_accum)).backward()
-                accum_loss += float(loss.detach().item()) / float(grad_accum)
-                accum_vel += float(metrics.get("loss_vel", 0.0)) / float(grad_accum)
-                accum_grad += float(metrics.get("loss_grad", 0.0)) / float(grad_accum)
-                accum_gratio += float(metrics.get("pred_grad_ratio", 1.0)) / float(grad_accum)
-                accum_rollout += int(metrics.get("rollout_used", 0))
-                accum_drop += int(metrics.get("prompt_dropped", 0))
-                last_metrics = metrics
+                    if step_fn is training_step:
+                        loss, metrics = step_fn(
+                            generator_adapter,
+                            sample,
+                            loss_fn,
+                            train_cfg,
+                            step=step,
+                            null_cond=null_cond,
+                            rng=py_rng,
+                            branch_rng=branch_rng,
+                            force_rollout=micro_force_rollout,
+                            rollout_steps_override=micro_rollout_steps,
+                            torch_generator=t_gen,
+                        )
+                    else:
+                        loss, metrics = step_fn(
+                            generator_adapter,
+                            sample,
+                            loss_fn,
+                            train_cfg,
+                            step=step,
+                            null_cond=null_cond,
+                            rng=py_rng,
+                            torch_generator=t_gen,
+                        )
+                    if not torch.isfinite(loss):
+                        local_ok = 0
+                        step_err = f"Non-finite loss at rank={rank} step={step}"
+                    elif local_ok:
+                        (loss / float(grad_accum)).backward()
+                        vel_val = float(metrics.get("loss_vel", 0.0))
+                        r_used = int(metrics.get("rollout_used", 0))
+                        p_drop = int(metrics.get("prompt_dropped", 0))
+                        accum_loss += float(loss.detach().item()) / float(grad_accum)
+                        accum_vel += vel_val / float(grad_accum)
+                        accum_edit_w += float(metrics.get("edit_weight_ratio", 1.0)) / float(grad_accum)
+                        accum_rollout += r_used
+                        accum_drop += p_drop
+                        accum_short += int(metrics.get("used_short_prompt", 0))
+                        per_sample_vels = metrics.get("per_sample_vel_loss")
+                        b_tags = metrics.get("branch_tags")
+                        if (
+                            isinstance(per_sample_vels, list)
+                            and isinstance(b_tags, list)
+                            and len(per_sample_vels) == len(b_tags)
+                        ):
+                            for tag, sv in zip(b_tags, per_sample_vels):
+                                if tag == "dropout_identity":
+                                    drop_vel_sum += float(sv)
+                                    drop_cnt += 1.0
+                                elif tag == "rollout_reanchor":
+                                    rollout_vel_sum += float(sv)
+                                    rollout_cnt += 1.0
+                                else:
+                                    bridge_vel_sum += float(sv)
+                                    bridge_cnt += 1.0
+                        elif p_drop:
+                            drop_vel_sum += vel_val
+                            drop_cnt += 1.0
+                        elif r_used:
+                            rollout_vel_sum += vel_val
+                            rollout_cnt += 1.0
+                        else:
+                            bridge_vel_sum += vel_val
+                            bridge_cnt += 1.0
+                except Exception as exc:
+                    local_ok = 0
+                    step_err = f"rank={rank} step={step} micro={micro_idx}: {exc}"
+
+            # Cross-rank health check so a corrupt image or NaN on 1 rank skips cleanly across all ranks (no HCCL hang).
+            ok_tensor = torch.tensor([local_ok], device=generator_adapter.device, dtype=torch.int32)
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                dist.all_reduce(ok_tensor, op=dist.ReduceOp.MIN)
+            if int(ok_tensor.item()) == 0:
+                if optimizer is not None:
+                    optimizer.zero_grad(set_to_none=True)
+                for p in params:
+                    p.grad = None
+                if step_err or rank == 0:
+                    print(f"[WARN] Skipping step {step} across all ranks ({step_err or 'peer rank failure'})", flush=True)
+                continue
 
             if use_zero1:
                 grad_norm = _zero1_reduce_and_clip(
@@ -476,8 +691,19 @@ def train_corrector(
             else:
                 _sync_gradients(params)
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(params, float(train_cfg.gradient_clip)))
-            if not math.isfinite(grad_norm):
-                raise RuntimeError(f"Non-finite grad_norm at rank={rank} step={step}")
+
+            gn_ok = torch.tensor([1 if math.isfinite(grad_norm) else 0], device=generator_adapter.device, dtype=torch.int32)
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                dist.all_reduce(gn_ok, op=dist.ReduceOp.MIN)
+            if int(gn_ok.item()) == 0:
+                if optimizer is not None:
+                    optimizer.zero_grad(set_to_none=True)
+                for p in params:
+                    p.grad = None
+                if rank == 0:
+                    print(f"[WARN] Skipping step {step} across all ranks (non-finite grad_norm={grad_norm})", flush=True)
+                continue
+
             if optimizer is not None:
                 optimizer.step()
             if use_zero1:
@@ -490,12 +716,39 @@ def train_corrector(
                         src = p.detach().to(device=ema_buf.device, dtype=torch.float32)
                         ema_buf.mul_(decay).add_(src, alpha=1.0 - decay)
 
-            # Average scalar loss across ranks for accurate rank-0 logging
-            loss_tensor = torch.tensor([accum_loss], device=generator_adapter.device, dtype=torch.float32)
-            if dist.is_initialized() and dist.get_world_size() > 1:
-                dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
-                loss_tensor.div_(float(dist.get_world_size()))
-            mean_loss = float(loss_tensor.item())
+            # Aggregate scalar & per-branch metrics across all ranks for exact global rank-0 logging
+            metrics_vec = torch.tensor(
+                [
+                    accum_loss,
+                    accum_vel,
+                    accum_edit_w,
+                    accum_rollout / local_batch_samples,
+                    accum_drop / local_batch_samples,
+                    accum_short / local_batch_samples,
+                    bridge_vel_sum,
+                    bridge_cnt,
+                    rollout_vel_sum,
+                    rollout_cnt,
+                    drop_vel_sum,
+                    drop_cnt,
+                    bad_pair_retries,
+                ],
+                device=generator_adapter.device,
+                dtype=torch.float32,
+            )
+            world_f = float(dist.get_world_size()) if (dist.is_initialized() and dist.get_world_size() > 1) else 1.0
+            if world_f > 1.0:
+                dist.all_reduce(metrics_vec, op=dist.ReduceOp.SUM)
+            vals = metrics_vec.tolist()
+            mean_loss, mean_vel, mean_edit_w, mean_rollout, mean_drop, mean_short = (
+                float(v) / world_f for v in vals[:6]
+            )
+            g_bridge_sum, g_bridge_cnt, g_roll_sum, g_roll_cnt, g_drop_sum, g_drop_cnt, g_bad_pairs = (
+                float(v) for v in vals[6:]
+            )
+            loss_bridge_vel = round(g_bridge_sum / g_bridge_cnt, 6) if g_bridge_cnt > 0.0 else None
+            loss_rollout_vel = round(g_roll_sum / g_roll_cnt, 6) if g_roll_cnt > 0.0 else None
+            loss_drop_vel = round(g_drop_sum / g_drop_cnt, 6) if g_drop_cnt > 0.0 else None
             last_loss = mean_loss
             sec = time.perf_counter() - t0
 
@@ -505,12 +758,15 @@ def train_corrector(
                     "epoch": consumed_epoch,
                     "lr": lr,
                     "loss": round(mean_loss, 6),
-                    "loss_vel": round(accum_vel, 6),
-                    "loss_grad": round(accum_grad, 6),
-                    "pred_grad_ratio": round(accum_gratio, 4),
-                    "edit_weight_ratio": round(float(last_metrics.get("edit_weight_ratio", 1.0)), 3),
-                    "rollout_frac": round(accum_rollout / float(grad_accum), 3),
-                    "drop_frac": round(accum_drop / float(grad_accum), 3),
+                    "loss_vel": round(mean_vel, 6),
+                    "loss_bridge_vel": loss_bridge_vel,
+                    "loss_rollout_vel": loss_rollout_vel,
+                    "loss_drop_vel": loss_drop_vel,
+                    "edit_weight_ratio": round(mean_edit_w, 3),
+                    "rollout_frac": round(mean_rollout, 3),
+                    "drop_frac": round(mean_drop, 3),
+                    "short_prompt_frac": round(mean_short, 3),
+                    "bad_pairs": int(round(g_bad_pairs)),
                     "grad_norm": round(grad_norm, 5),
                     "global_batch": global_batch,
                     "seconds": round(sec, 4),
@@ -519,9 +775,13 @@ def train_corrector(
                 with log_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                 if step == 1 or step % max(1, int(train_cfg.log_every)) == 0 or step == int(max_steps):
+                    br_s = f"{loss_bridge_vel:.4f}" if loss_bridge_vel is not None else "-"
+                    rl_s = f"{loss_rollout_vel:.4f}" if loss_rollout_vel is not None else "-"
+                    dr_s = f"{loss_drop_vel:.4f}" if loss_drop_vel is not None else "-"
                     print(
                         f"[step {step:05d}/{int(max_steps):05d}] loss={mean_loss:.5f} "
-                        f"(vel={accum_vel:.5f} grad={accum_grad:.5f} gRatio={accum_gratio:.3f}) "
+                        f"(vel={mean_vel:.5f} br={br_s} rl={rl_s} dr={dr_s} "
+                        f"roll={mean_rollout:.2f} drop={mean_drop:.2f}) "
                         f"gnorm={grad_norm:.3f} lr={lr:.2e} {row['samples_per_sec']:.1f} smp/s",
                         flush=True,
                     )
@@ -532,12 +792,8 @@ def train_corrector(
                     generator_adapter,
                     step,
                     config_payload or {},
-                    optimizer=None if large_trainable else optimizer,
-                    ema_state=(
-                        {k: v.to(dtype=torch.bfloat16) for k, v in ema_state.items()}
-                        if (ema_state is not None and large_trainable)
-                        else ema_state
-                    ),
+                    optimizer=None if use_zero1 else optimizer,
+                    ema_state=ema_state,
                     trainer_state={"cursor": consumed_cursor, "epoch": consumed_epoch},
                     keep_checkpoints=train_cfg.keep_checkpoints,
                 )
@@ -551,6 +807,7 @@ def train_corrector(
         "protocol": "reflective_t2i_v1",
         "steps": int(max_steps),
         "world_size": int(world_size),
+        "micro_batch_size": micro_bsz,
         "grad_accum": grad_accum,
         "global_batch": global_batch,
         "final_loss": last_loss,

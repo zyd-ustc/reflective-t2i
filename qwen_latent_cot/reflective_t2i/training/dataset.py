@@ -193,6 +193,11 @@ class ReflectiveEditPairDataset(Dataset):
         strict_geometry: bool = True,
         max_aspect_ratio_rel_diff: float = 0.02,
         move_oversample: int = 1,
+        count_remove_oversample: int = 1,
+        count_add_oversample: int = 1,
+        filter_style: bool = False,
+        filter_ambiguous: bool = False,
+        require_target_caption: bool = False,
         path_remaps: Sequence[tuple[str, str]] = DEFAULT_PATH_REMAPS,
     ) -> None:
         self.width = int(width)
@@ -219,6 +224,9 @@ class ReflectiveEditPairDataset(Dataset):
         total_manifest_rows = 0
         split_candidate_rows = 0
         rejected_unapproved = 0
+        rejected_style_filter = 0
+        rejected_ambiguous = 0
+        rejected_missing_caption = 0
         rejected_missing_fields = 0
         rejected_missing_files = 0
         aspect_mismatches: list[dict[str, Any]] = []
@@ -255,6 +263,12 @@ class ReflectiveEditPairDataset(Dataset):
                     if not bool(raw.get("semantic_approved", raw.get("approved", True))):
                         rejected_unapproved += 1
                         continue
+                    if filter_style and bool(raw.get("is_global_style_filter", False)):
+                        rejected_style_filter += 1
+                        continue
+                    if filter_ambiguous and bool(raw.get("is_ambiguous", False)):
+                        rejected_ambiguous += 1
+                        continue
                     src = raw.get("source_image")
                     tar = raw.get("target_image")
                     edit = " ".join(
@@ -262,6 +276,11 @@ class ReflectiveEditPairDataset(Dataset):
                     )
                     if not src or not tar or not edit:
                         rejected_missing_fields += 1
+                        continue
+                    target_cap = str(raw.get("target_caption") or raw.get("tail_condition") or "").strip()
+                    short_target = str(raw.get("short_target_prompt") or "").strip()
+                    if require_target_caption and not (target_cap or short_target):
+                        rejected_missing_caption += 1
                         continue
                     src_p = _resolve_path(root, src, self.path_remaps)
                     tar_p = _resolve_path(root, tar, self.path_remaps)
@@ -310,7 +329,8 @@ class ReflectiveEditPairDataset(Dataset):
                             "target_image": str(tar_p),
                             "edit_instruction": edit,
                             "original_prompt": str(raw.get("source_caption") or raw.get("original_prompt") or "").strip(),
-                            "target_caption": str(raw.get("target_caption") or raw.get("tail_condition") or "").strip(),
+                            "target_caption": target_cap,
+                            "short_target_prompt": short_target,
                             "geometry": raw.get("geometry"),
                             "semantic_task": str(action_tag),
                             "source_family": sfam,
@@ -318,9 +338,28 @@ class ReflectiveEditPairDataset(Dataset):
                         }
                     )
 
+        base_rows_for_oversample = list(rows)
         if move_oversample > 1:
-            moves = [row for row in rows if row["semantic_task"].strip().lower() in {"move", "spatial_move", "spatial"}]
-            rows.extend(moves * (move_oversample - 1))
+            moves = [
+                row
+                for row in base_rows_for_oversample
+                if row["semantic_task"].strip().lower() in {"move", "spatial_move", "spatial"}
+            ]
+            rows.extend(moves * (int(move_oversample) - 1))
+        if count_remove_oversample > 1:
+            cnt_rem = [
+                row
+                for row in base_rows_for_oversample
+                if row["semantic_task"].strip().lower() in {"count_remove", "count_reduce"}
+            ]
+            rows.extend(cnt_rem * (int(count_remove_oversample) - 1))
+        if count_add_oversample > 1:
+            cnt_add = [
+                row
+                for row in base_rows_for_oversample
+                if row["semantic_task"].strip().lower() in {"count_add", "count_increase"}
+            ]
+            rows.extend(cnt_add * (int(count_add_oversample) - 1))
 
         if max_records is not None and len(rows) > int(max_records):
             rng = random.Random(int(seed))
@@ -336,6 +375,9 @@ class ReflectiveEditPairDataset(Dataset):
             "split_candidate_rows": split_candidate_rows,
             "kept_rows": len(self.rows),
             "rejected_unapproved": rejected_unapproved,
+            "rejected_style_filter": rejected_style_filter,
+            "rejected_ambiguous": rejected_ambiguous,
+            "rejected_missing_caption": rejected_missing_caption,
             "rejected_missing_fields": rejected_missing_fields,
             "rejected_missing_files": rejected_missing_files,
             "rejected_aspect_mismatch": len(aspect_mismatches),
@@ -400,5 +442,185 @@ class ReflectiveEditPairDataset(Dataset):
             "edit_instruction": row["edit_instruction"],
             "original_prompt": row["original_prompt"],
             "target_caption": row["target_caption"],
+            "short_target_prompt": row["short_target_prompt"],
+            "semantic_task": row["semantic_task"],
+        }
+
+
+class PreencodedEditPairDataset(Dataset):
+    """Zero-VAE, memory-mapped dataset loading sharded bf16 latents from `scripts/preencode_latents64.py`.
+
+    Eliminates online PIL decode and frozen VAE encoding during training while preserving
+    identical Phase 2 filtering, split-isolation checks, and action-bucket oversampling.
+    """
+
+    def __init__(
+        self,
+        preencoded_dir: str | Path,
+        *,
+        split: str = "train",
+        max_records: int | None = None,
+        seed: int = 31,
+        move_oversample: int = 1,
+        count_remove_oversample: int = 1,
+        count_add_oversample: int = 1,
+        filter_style: bool = False,
+        filter_ambiguous: bool = False,
+        require_target_caption: bool = False,
+    ) -> None:
+        import numpy as np
+
+        self.root = Path(preencoded_dir).resolve()
+        self.split = str(split)
+
+        done_paths = sorted(self.root.glob("shard_*.done.json"))
+        if not done_paths:
+            raise FileNotFoundError(f"No pre-encoded shard_*.done.json found under {self.root}")
+
+        self._shard_meta: dict[int, dict[str, Any]] = {}
+        self._mmaps: dict[int, tuple[np.memmap, np.memmap, np.memmap]] = {}
+
+        rows: list[dict[str, Any]] = []
+        source_family_splits: dict[str, str] = {}
+        prompt_family_splits: dict[str, str] = {}
+        total_manifest_rows = 0
+        rejected_unapproved = 0
+        rejected_style_filter = 0
+        rejected_ambiguous = 0
+        rejected_missing_caption = 0
+        rejected_missing_fields = 0
+
+        for dp in done_paths:
+            sinfo = json.loads(dp.read_text(encoding="utf-8"))
+            sidx = int(sinfo["shard_idx"])
+            count = int(sinfo["count"])
+            lat_shape = tuple(int(v) for v in sinfo["latent_shape"])
+            self._shard_meta[sidx] = {
+                "count": count,
+                "latent_shape": lat_shape,
+                "storage_dtype": str(sinfo.get("storage_dtype", "bfloat16")),
+                "src_path": self.root / f"shard_{sidx:03d}.src.bin",
+                "tar_path": self.root / f"shard_{sidx:03d}.tar.bin",
+                "mask_path": self.root / f"shard_{sidx:03d}.mask.bin",
+            }
+            meta_path = self.root / f"shard_{sidx:03d}.meta.jsonl"
+            with meta_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    total_manifest_rows += 1
+                    raw = json.loads(line)
+                    row_split = str(raw.get("split", "train"))
+                    sfam = str(raw.get("source_family") or raw.get("uid") or "")
+                    if sfam:
+                        prev_s = source_family_splits.setdefault(sfam, row_split)
+                        if prev_s != row_split:
+                            raise ValueError(f"source_family {sfam} crosses splits ({prev_s} vs {row_split})")
+                    pfam = _resolve_prompt_family(raw)
+                    if pfam:
+                        prev_p = prompt_family_splits.setdefault(pfam, row_split)
+                        if prev_p != row_split:
+                            raise ValueError(f"prompt_family {pfam} crosses splits ({prev_p} vs {row_split})")
+
+                    if row_split != self.split:
+                        continue
+                    if not bool(raw.get("semantic_approved", True)):
+                        rejected_unapproved += 1
+                        continue
+                    if filter_style and bool(raw.get("is_global_style_filter", False)):
+                        rejected_style_filter += 1
+                        continue
+                    if filter_ambiguous and bool(raw.get("is_ambiguous", False)):
+                        rejected_ambiguous += 1
+                        continue
+                    edit = " ".join(str(raw.get("edit_instruction") or "").split()).strip()
+                    if not edit:
+                        rejected_missing_fields += 1
+                        continue
+                    target_cap = str(raw.get("target_caption") or "").strip()
+                    short_target = str(raw.get("short_target_prompt") or "").strip()
+                    if require_target_caption and not (target_cap or short_target):
+                        rejected_missing_caption += 1
+                        continue
+                    rows.append(
+                        {
+                            "shard_idx": sidx,
+                            "row_idx": int(raw["row_idx"]),
+                            "uid": str(raw["uid"]),
+                            "edit_instruction": edit,
+                            "original_prompt": str(raw.get("source_caption") or "").strip(),
+                            "target_caption": target_cap,
+                            "short_target_prompt": short_target,
+                            "semantic_task": str(raw.get("semantic_task") or "other"),
+                        }
+                    )
+
+        base_rows = list(rows)
+        if move_oversample > 1:
+            moves = [r for r in base_rows if r["semantic_task"].strip().lower() in {"move", "spatial_move", "spatial"}]
+            rows.extend(moves * (int(move_oversample) - 1))
+        if count_remove_oversample > 1:
+            crem = [r for r in base_rows if r["semantic_task"].strip().lower() in {"count_remove", "count_reduce"}]
+            rows.extend(crem * (int(count_remove_oversample) - 1))
+        if count_add_oversample > 1:
+            cadd = [r for r in base_rows if r["semantic_task"].strip().lower() in {"count_add", "count_increase"}]
+            rows.extend(cadd * (int(count_add_oversample) - 1))
+
+        if max_records is not None and len(rows) > int(max_records):
+            rng = random.Random(int(seed))
+            rng.shuffle(rows)
+            rows = rows[: int(max_records)]
+
+        if not rows:
+            raise ValueError(f"No valid pre-encoded rows found for split={self.split} in {self.root}")
+        self.rows = rows
+        self.stats: dict[str, Any] = {
+            "split": self.split,
+            "preencoded": True,
+            "total_manifest_rows": total_manifest_rows,
+            "kept_rows": len(self.rows),
+            "rejected_unapproved": rejected_unapproved,
+            "rejected_style_filter": rejected_style_filter,
+            "rejected_ambiguous": rejected_ambiguous,
+            "rejected_missing_caption": rejected_missing_caption,
+            "rejected_missing_fields": rejected_missing_fields,
+        }
+
+    def _get_shard_mmaps(self, shard_idx: int):
+        pair = self._mmaps.get(shard_idx)
+        if pair is not None:
+            return pair
+        import numpy as np
+
+        info = self._shard_meta[shard_idx]
+        count = int(info["count"])
+        c, lh, lw = info["latent_shape"]
+        src_mm = np.memmap(info["src_path"], dtype=np.uint16, mode="r", shape=(count, c, lh, lw))
+        tar_mm = np.memmap(info["tar_path"], dtype=np.uint16, mode="r", shape=(count, c, lh, lw))
+        msk_mm = np.memmap(info["mask_path"], dtype=np.uint8, mode="r", shape=(count, 1, lh, lw))
+        pair = (src_mm, tar_mm, msk_mm)
+        self._mmaps[shard_idx] = pair
+        return pair
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        row = self.rows[index]
+        src_mm, tar_mm, msk_mm = self._get_shard_mmaps(int(row["shard_idx"]))
+        ridx = int(row["row_idx"])
+        src_u16 = torch.from_numpy(src_mm[ridx].copy())
+        tar_u16 = torch.from_numpy(tar_mm[ridx].copy())
+        msk_u8 = torch.from_numpy(msk_mm[ridx].copy())
+        return {
+            "uid": row["uid"],
+            "source_latent": src_u16.view(torch.bfloat16).float(),
+            "target_latent": tar_u16.view(torch.bfloat16).float(),
+            "valid": msk_u8.float() / 255.0,
+            "edit_instruction": row["edit_instruction"],
+            "original_prompt": row["original_prompt"],
+            "target_caption": row["target_caption"],
+            "short_target_prompt": row["short_target_prompt"],
             "semantic_task": row["semantic_task"],
         }

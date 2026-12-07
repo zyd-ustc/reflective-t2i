@@ -1,4 +1,4 @@
-"""Unified GeneratorAdapter factory & checkpoint loader across Z-Image, SD3.5, and SenseNova-U1.5."""
+"""Unified GeneratorAdapter factory & checkpoint loader for Z-Image and SD3.5."""
 
 from __future__ import annotations
 
@@ -8,15 +8,8 @@ from typing import Any
 import torch
 
 from .base import GeneratorAdapter
-from .diffusers.sd35 import SD35_NATIVE_LATENT_STD, SD35Adapter, SD35Config
-from .diffusers.z_image import Z_IMAGE_NATIVE_LATENT_STD, ZImageAdapter, ZImageConfig
-from .u15 import U15_NATIVE_PIXEL_STD, U15Adapter, U15Config
-
-DEFAULT_NATIVE_STD_BY_ADAPTER: dict[str, tuple[float, ...]] = {
-    "z_image_s3dit": Z_IMAGE_NATIVE_LATENT_STD,
-    "diffusers_sd35": SD35_NATIVE_LATENT_STD,
-    "sensenova_u15": U15_NATIVE_PIXEL_STD,
-}
+from .diffusers.sd35 import SD35Adapter, SD35Config
+from .diffusers.z_image import ZImageAdapter, ZImageConfig
 
 
 def build_generator(
@@ -29,8 +22,9 @@ def build_generator(
     default_sd_size: int = 512,
     default_zimage_src: str | None = None,
     config_root: str | Path | None = None,
-) -> SD35Adapter | ZImageAdapter | U15Adapter:
-    """Instantiate any supported GeneratorAdapter (`z_image_s3dit`, `diffusers_sd35`, `sensenova_u15`)."""
+) -> SD35Adapter | ZImageAdapter:
+    """Instantiate a supported GeneratorAdapter (`z_image_s3dit`, `diffusers_sd35`)."""
+    del config_root  # retained in signature for caller compatibility
     g = cfg["generator"]
     c = cfg.get("corrector", {})
     adapter_name = str(g["adapter"])
@@ -76,23 +70,6 @@ def build_generator(
         )
         return SD35Adapter.from_pretrained(config, device=device, attach_corrector=attach_corrector)
 
-    if adapter_name == "sensenova_u15":
-        src_path = Path(str(g.get("source_path", "../sensenova-u15-c35c83b")))
-        if not src_path.is_absolute() and config_root is not None:
-            src_path = (Path(config_root) / src_path).resolve()
-        config = U15Config(
-            model_path=g["model_path"],
-            source_path=str(src_path),
-            width=int(g.get("width", 512)),
-            height=int(g.get("height", 512)),
-            num_inference_steps=int(g.get("num_inference_steps", 50)),
-            timestep_shift=float(g.get("timestep_shift", 3.0)),
-            lora_rank=int(c.get("rank", default_rank)),
-            activation_checkpointing=bool(c.get("activation_checkpointing", True)),
-            **common,
-        )
-        return U15Adapter.from_pretrained(config, device=device, attach_corrector=attach_corrector)
-
     raise ValueError(f"Unsupported generator adapter: {adapter_name}")
 
 
@@ -109,16 +86,15 @@ def load_corrector_weights(
     path = Path(checkpoint)
     if path.is_dir():
         candidates = (
-            [path / "corrector_ema.pt", path / "corrector.pt", path / "rank_00000.pt"]
+            [path / "corrector_ema.pt", path / "corrector.pt"]
             if prefer_ema
-            else [path / "corrector.pt", path / "corrector_ema.pt", path / "rank_00000.pt"]
+            else [path / "corrector.pt", path / "corrector_ema.pt"]
         )
         chosen = next((cand for cand in candidates if cand.exists()), None)
         if chosen is None:
             raise FileNotFoundError(f"No corrector checkpoint found in {path}")
         path = chosen
-    weights_only = path.name != "rank_00000.pt"
-    sd = torch.load(path, map_location="cpu", weights_only=weights_only)
+    sd = torch.load(path, map_location="cpu", weights_only=True)
     adapter.corrector.load_state_dict_trainable(sd, strict=strict)
     del sd
     return path

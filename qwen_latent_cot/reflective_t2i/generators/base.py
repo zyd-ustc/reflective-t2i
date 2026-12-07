@@ -1,4 +1,4 @@
-"""Abstract GeneratorAdapter with shared Euler/Heun flow sampling, lookahead preview, and forward-hook NFE tracking."""
+"""Abstract GeneratorAdapter with shared Euler flow sampling, lookahead preview, and forward-hook NFE tracking."""
 
 from __future__ import annotations
 
@@ -116,6 +116,103 @@ class GeneratorAdapter(ABC):
     def encode_prompt(self, text: str | None) -> ConditionBundle:
         """Encode native T2I text prompt (or unconditional empty prompt when text is None)."""
 
+    @staticmethod
+    def _collate_condition_bundles(
+        bundles: Sequence[ConditionBundle],
+        *,
+        mode: str | None = None,
+    ) -> ConditionBundle:
+        if not bundles:
+            raise ValueError("Expected at least one ConditionBundle to collate")
+        if len(bundles) == 1:
+            b0 = bundles[0]
+            return ConditionBundle(raw_text=b0.raw_text, payload=b0.payload, mode=mode or b0.mode)
+        first = bundles[0].payload
+        if isinstance(first, list):
+            payload: Any = [item for b in bundles for item in b.payload]
+        elif isinstance(first, tuple) and all(isinstance(t, torch.Tensor) for t in first):
+            payload = tuple(torch.cat([b.payload[k] for b in bundles], dim=0) for k in range(len(first)))
+        elif isinstance(first, torch.Tensor):
+            payload = torch.cat([b.payload for b in bundles], dim=0)
+        else:
+            payload = [b.payload for b in bundles]
+        return ConditionBundle(
+            raw_text=" | ".join("" if b.raw_text is None else str(b.raw_text) for b in bundles),
+            payload=payload,
+            mode=mode or bundles[0].mode,
+        )
+
+    def encode_prompts_batch(self, texts: Sequence[str | None]) -> ConditionBundle:
+        """Encode a batch of prompts into one collated ConditionBundle (subclasses override for single-forward speed)."""
+        items = list(texts)
+        if not items:
+            raise ValueError("encode_prompts_batch requires at least one prompt")
+        if len(items) == 1:
+            return self.encode_prompt(items[0])
+        return self._collate_condition_bundles([self.encode_prompt(t) for t in items])
+
+    @staticmethod
+    def select_condition_bundle(
+        primary: ConditionBundle,
+        fallback: ConditionBundle,
+        use_fallback: Sequence[bool],
+    ) -> ConditionBundle:
+        """Per-sample merge of `primary` and `fallback` bundles for mixed-dropout micro-batches."""
+        flags = [bool(f) for f in use_fallback]
+        if not flags:
+            return primary
+        if not any(flags):
+            return primary
+        if all(flags):
+            bsz = len(flags)
+            fb_p = fallback.payload
+            if isinstance(fb_p, list) and len(fb_p) == 1 and bsz > 1:
+                return ConditionBundle(raw_text=fallback.raw_text, payload=[fb_p[0]] * bsz, mode=fallback.mode)
+            if isinstance(fb_p, tuple) and all(isinstance(t, torch.Tensor) for t in fb_p):
+                out_t = tuple(t.expand(bsz, *t.shape[1:]) if t.shape[0] == 1 else t for t in fb_p)
+                return ConditionBundle(raw_text=fallback.raw_text, payload=out_t, mode=fallback.mode)
+            if isinstance(fb_p, torch.Tensor) and fb_p.shape[0] == 1 and bsz > 1:
+                return ConditionBundle(
+                    raw_text=fallback.raw_text,
+                    payload=fb_p.expand(bsz, *fb_p.shape[1:]),
+                    mode=fallback.mode,
+                )
+            return fallback
+
+        bsz = len(flags)
+        p_pay = primary.payload
+        f_pay = fallback.payload
+        if isinstance(p_pay, list) and isinstance(f_pay, list):
+            merged_list = [
+                (f_pay[i] if len(f_pay) == bsz else f_pay[0]) if flags[i] else (p_pay[i] if len(p_pay) == bsz else p_pay[0])
+                for i in range(bsz)
+            ]
+            return ConditionBundle(raw_text=primary.raw_text, payload=merged_list, mode=primary.mode)
+        if isinstance(p_pay, tuple) and isinstance(f_pay, tuple) and all(isinstance(t, torch.Tensor) for t in p_pay):
+            merged_tuple = []
+            for pt, ft in zip(p_pay, f_pay):
+                pt_b = pt.expand(bsz, *pt.shape[1:]) if pt.shape[0] == 1 else pt
+                ft_b = ft.expand(bsz, *ft.shape[1:]) if ft.shape[0] == 1 else ft
+                m = torch.tensor(flags, device=pt_b.device, dtype=torch.bool).view(bsz, *([1] * (pt_b.ndim - 1)))
+                merged_tuple.append(torch.where(m, ft_b.to(device=pt_b.device, dtype=pt_b.dtype), pt_b))
+            return ConditionBundle(raw_text=primary.raw_text, payload=tuple(merged_tuple), mode=primary.mode)
+        if isinstance(p_pay, torch.Tensor) and isinstance(f_pay, torch.Tensor):
+            pt_b = p_pay.expand(bsz, *p_pay.shape[1:]) if p_pay.shape[0] == 1 else p_pay
+            ft_b = f_pay.expand(bsz, *f_pay.shape[1:]) if f_pay.shape[0] == 1 else f_pay
+            m = torch.tensor(flags, device=pt_b.device, dtype=torch.bool).view(bsz, *([1] * (pt_b.ndim - 1)))
+            return ConditionBundle(
+                raw_text=primary.raw_text,
+                payload=torch.where(m, ft_b.to(device=pt_b.device, dtype=pt_b.dtype), pt_b),
+                mode=primary.mode,
+            )
+        merged_generic = [
+            (f_pay[i] if isinstance(f_pay, list) and len(f_pay) == bsz else f_pay)
+            if flags[i]
+            else (p_pay[i] if isinstance(p_pay, list) and len(p_pay) == bsz else p_pay)
+            for i in range(bsz)
+        ]
+        return ConditionBundle(raw_text=primary.raw_text, payload=merged_generic, mode=primary.mode)
+
     @abstractmethod
     def encode_clean(self, rgb_minus1_1: torch.Tensor) -> torch.Tensor:
         """Encode RGB image tensor in [-1, 1] into the generator's clean flow space (pixel or VAE latent)."""
@@ -170,6 +267,37 @@ class GeneratorAdapter(ABC):
         bundle.mode = condition_mode
         return bundle
 
+    def encode_edit_conditions_batch(
+        self,
+        *,
+        feedbacks: Sequence[str],
+        original_prompts: Sequence[str | None] | None = None,
+        target_rewrites: Sequence[str | None] | None = None,
+        condition_mode: ConditionMode = "native_prompt_plus_feedback",
+    ) -> ConditionBundle:
+        """Batched feedback conditioning encoder matching `encode_edit_condition` semantics."""
+        n = len(feedbacks)
+        if n == 0:
+            raise ValueError("encode_edit_conditions_batch requires at least one item")
+        origs = list(original_prompts) if original_prompts is not None else [None] * n
+        rews = list(target_rewrites) if target_rewrites is not None else [None] * n
+        texts: list[str | None] = []
+        for fb_raw, orig_raw, rew_raw in zip(feedbacks, origs, rews):
+            fb = " ".join(str(fb_raw or "").split()).strip()
+            if not fb:
+                texts.append(None)
+                continue
+            scene = " ".join(str(rew_raw or orig_raw or "").split()).strip()
+            if condition_mode == "feedback_only" or not scene:
+                texts.append(f"Edit request: {fb}")
+            elif condition_mode == "native_prompt_plus_feedback":
+                texts.append(f"Prompt: {scene}\nEdit request: {fb}")
+            else:
+                raise ValueError(f"Unsupported condition_mode: {condition_mode}")
+        bundle = self.encode_prompts_batch(texts)
+        bundle.mode = condition_mode
+        return bundle
+
     @torch.no_grad()
     def _native_guided_clean_and_v(
         self,
@@ -180,15 +308,41 @@ class GeneratorAdapter(ABC):
         cfg_scale: float,
         cfg_interval: tuple[float, float] = (0.0, 0.80),
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x_pos = self.predict_clean(z, p, cond, use_corrector=False)
-        v_pos = self.geometry.from_clean_to_v_clean(z, p, x_pos)
+        """Compute native CFG-guided velocity directly via predict_v_clean (no 1/(1-p) t_eps clamp)."""
+        zf = z.float()
+        v_pos = self.predict_v_clean(z, p, cond, use_corrector=False).float()
         lo, hi = float(cfg_interval[0]), float(cfg_interval[1])
         if uncond is None or float(cfg_scale) <= 1.0 + 1e-6 or not (lo <= p <= hi):
+            x_pos = zf + (1.0 - float(p)) * v_pos
             return x_pos, v_pos
-        x_neg = self.predict_clean(z, p, uncond, use_corrector=False)
-        v_neg = self.geometry.from_clean_to_v_clean(z, p, x_neg)
+        v_neg = self.predict_v_clean(z, p, uncond, use_corrector=False).float()
         v_cfg = v_neg + float(cfg_scale) * (v_pos - v_neg)
-        return x_pos, v_cfg
+        x_guided = zf + (1.0 - float(p)) * v_cfg
+        return x_guided, v_cfg
+
+    def _preview_nodes(
+        self,
+        start_p: float,
+        steps: int,
+        cfg_interval: tuple[float, float],
+    ) -> list[float]:
+        """Build lookahead/draft nodes placing the final refinement hop outside cfg_interval."""
+        k = max(1, int(steps))
+        p_s = float(start_p)
+        hi = float(cfg_interval[1])
+        if k == 1:
+            return [p_s, 1.0]
+        if k == 2:
+            mid = max(min(0.92, 0.5 * (p_s + 1.0)), min(0.82, hi + 0.01))
+            return [p_s, mid, 1.0] if mid > p_s + 1e-3 else [p_s, 1.0]
+        if k == 3:
+            # Place step 3 outside cfg_interval (1 unguided NFE) and bisect [p_s, mid2] cleanly:
+            # e.g. p_s=0.24, hi=0.80 -> [0.24, 0.525, 0.81, 1.0] (max Δp=0.285 vs 0.57, only +2 NFEs).
+            mid2 = max(min(0.92, p_s + 0.72 * (1.0 - p_s)), min(0.82, hi + 0.01))
+            mid1 = 0.5 * (p_s + mid2)
+            if mid2 > mid1 + 1e-3 and mid1 > p_s + 1e-3:
+                return [p_s, mid1, mid2, 1.0]
+        return preview_progress_subgrid(self.progress_grid(), p_s, steps=k)
 
     @torch.no_grad()
     def sample_until(
@@ -226,23 +380,11 @@ class GeneratorAdapter(ABC):
         *,
         steps: int = 3,
         cfg_interval: tuple[float, float] = (0.0, 0.80),
-        use_heun: bool = False,
     ) -> Image.Image:
-        """Multi-step lookahead preview on a detached copy without mutating ``state``."""
-        sub = preview_progress_subgrid(self.progress_grid(), state.progress, steps=steps)
+        """Multi-step Euler lookahead preview on a detached copy without mutating ``state``."""
+        sub = self._preview_nodes(state.progress, steps, cfg_interval)
         z = state.tensor.detach().float().clone()
-
-        if use_heun and len(sub) >= 2:
-            dt0 = sub[1] - sub[0]
-            _, v0 = self._native_guided_clean_and_v(z, sub[0], cond, uncond, cfg_scale, cfg_interval)
-            proposal = z + dt0 * v0
-            _, v1 = self._native_guided_clean_and_v(proposal, sub[1], cond, uncond, cfg_scale, cfg_interval)
-            z = z + 0.5 * dt0 * (v0 + v1)
-            rem = zip(sub[1:-1], sub[2:])
-        else:
-            rem = zip(sub[:-1], sub[1:])
-
-        for left, right in rem:
+        for left, right in zip(sub[:-1], sub[1:]):
             _, v = self._native_guided_clean_and_v(z, left, cond, uncond, cfg_scale, cfg_interval)
             z = z + (right - left) * v
         return self.decode_preview(z)
@@ -266,7 +408,7 @@ class GeneratorAdapter(ABC):
         """
         p0 = float(state.progress)
         z0 = state.tensor.detach().float()
-        x_pos0, v0 = self._native_guided_clean_and_v(z0, p0, cond, uncond, cfg_scale, cfg_interval)
+        x_guided0, v0 = self._native_guided_clean_and_v(z0, p0, cond, uncond, cfg_scale, cfg_interval)
 
         tail_grid = segment_progress_grid(self.progress_grid(), p0, 1.0)
         if len(tail_grid) >= 2:
@@ -278,45 +420,12 @@ class GeneratorAdapter(ABC):
         else:
             next_native_state = state.detach_clone()
 
-        sub = preview_progress_subgrid(self.progress_grid(), p0, steps=steps)
+        sub = self._preview_nodes(p0, steps, cfg_interval)
         z_prev = z0 + (sub[1] - sub[0]) * v0
         for left, right in zip(sub[1:-1], sub[2:]):
             _, v = self._native_guided_clean_and_v(z_prev, left, cond, uncond, cfg_scale, cfg_interval)
             z_prev = z_prev + (right - left) * v
-        return self.decode_preview(z_prev), next_native_state, x_pos0
-
-    @torch.no_grad()
-    def fast_draft_clean(
-        self,
-        state: LatentState,
-        cond: ConditionBundle,
-        uncond: ConditionBundle | None,
-        cfg_scale: float,
-        *,
-        steps: int = 2,
-        cfg_interval: tuple[float, float] = (0.0, 0.80),
-    ) -> tuple[torch.Tensor, int]:
-        """Fast 1..3-step native Euler clean-draft extraction from `state`."""
-        k = max(1, int(steps))
-        p_start = float(state.progress)
-        z = state.tensor.detach().float().clone()
-        nfe = 0
-        lo, hi = float(cfg_interval[0]), float(cfg_interval[1])
-        use_cfg_base = uncond is not None and float(cfg_scale) > 1.0 + 1e-6
-
-        if k == 1:
-            nodes = [p_start, 1.0]
-        elif k == 2:
-            mid = max(min(0.92, 0.5 * (p_start + 1.0)), min(0.82, hi + 0.01))
-            nodes = [p_start, mid, 1.0] if mid > p_start + 1e-3 else [p_start, 1.0]
-        else:
-            nodes = preview_progress_subgrid(self.progress_grid(), p_start, steps=k)
-
-        for left, right in zip(nodes[:-1], nodes[1:]):
-            _, v = self._native_guided_clean_and_v(z, left, cond, uncond, cfg_scale, cfg_interval)
-            nfe += 2 if (use_cfg_base and lo <= left <= hi) else 1
-            z = z + (right - left) * v
-        return z, nfe
+        return self.decode_preview(z_prev), next_native_state, x_guided0
 
     @torch.no_grad()
     def continue_native(

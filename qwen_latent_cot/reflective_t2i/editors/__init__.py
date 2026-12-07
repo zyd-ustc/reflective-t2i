@@ -1,4 +1,4 @@
-"""Model-specific state correctors (switchable / token-masked LoRA)."""
+"""Model-specific switchable / token-masked LoRA state correctors."""
 
 from .latent_lora import (
     LatentLoRAConfig,

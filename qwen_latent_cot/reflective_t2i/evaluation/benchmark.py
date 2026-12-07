@@ -11,6 +11,22 @@ from PIL import Image, ImageDraw
 import torch
 
 from ..core.contracts import ObserverBackend
+from ..core.reflection_policy import ReflectionPolicy, ReflectionPolicyConfig
+
+
+def step_indices_to_progress(grid: Sequence[float], step_indices: Sequence[int]) -> list[tuple[int, float]]:
+    """Map native sampling step indices onto exact progress values p in (0, 1) on `grid`."""
+    total_steps = max(1, len(grid) - 1)
+    out: list[tuple[int, float]] = []
+    seen: set[int] = set()
+    for raw_idx in step_indices:
+        idx = max(1, min(total_steps - 1, int(raw_idx)))
+        if idx in seen:
+            continue
+        seen.add(idx)
+        out.append((idx, round(float(grid[idx]), 6)))
+    out.sort(key=lambda pair: pair[0])
+    return out
 
 
 def compute_hf_grad(rgb_minus1_1: torch.Tensor) -> float:
@@ -49,45 +65,69 @@ def probe_read_progress(
     prompts: Sequence[str],
     candidate_progress: Sequence[float] = (0.24, 0.30, 0.36),
     *,
+    step_indices: Sequence[int] | None = None,
+    observer: ObserverBackend | None = None,
+    native_correct_labels: Sequence[int] | None = None,
+    confidence_threshold: float = 0.75,
     guidance_scale: float = 4.0,
     cfg_interval: tuple[float, float] = (0.0, 0.80),
-    lookahead_steps: int = 4,
+    lookahead_steps: int = 3,
     seed: int = 42,
+    seeds: Sequence[int] | None = None,
     out_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Zero-training calibration probe measuring step fraction and preview fidelity across read_progress."""
+    """Zero-training step-axis calibration probe measuring prefix cost, preview fidelity, and optional VLM R1 recall/FP."""
     grid = generator_adapter.progress_grid()
     total_steps = max(1, len(grid) - 1)
     null_cond = generator_adapter.encode_prompt(None)
 
+    if step_indices is not None and len(step_indices) > 0:
+        step_pairs = step_indices_to_progress(grid, step_indices)
+        eff_candidates = [p for _, p in step_pairs]
+        step_by_p = {f"{p:.4f}": s for s, p in step_pairs}
+    else:
+        eff_candidates = sorted(float(p) for p in candidate_progress)
+        step_by_p = {}
+
+    def _key(p: float) -> str:
+        return f"{p:.4f}" if step_indices is not None else f"{p:.2f}"
+
     step_summary = {}
-    for p in candidate_progress:
-        pf = float(p)
-        prefix_steps = sum(1 for v in grid if float(v) < pf - 1e-6)
+    for pf in eff_candidates:
+        k = _key(pf)
+        prefix_steps = step_by_p[k] if k in step_by_p else sum(1 for v in grid if float(v) < pf - 1e-6)
         mid_steps = sum(1 for v in grid if pf - 1e-6 <= float(v) <= min(0.99, pf + 0.24) + 1e-6)
-        step_summary[f"{pf:.2f}"] = {
-            "read_progress": pf,
-            "prefix_steps": prefix_steps,
-            "prefix_frac": round(prefix_steps / total_steps, 3),
-            "midband_steps_plus_0.24": mid_steps,
-            "tail_steps": total_steps - prefix_steps,
+        step_summary[k] = {
+            "read_progress": round(pf, 6),
+            "prefix_steps": int(prefix_steps),
+            "prefix_frac": round(prefix_steps / total_steps, 4),
+            "midband_steps_plus_0.24": int(mid_steps),
+            "tail_steps": int(total_steps - prefix_steps),
         }
 
-    per_p_l1 = {f"{float(p):.2f}": [] for p in candidate_progress}
-    per_p_hf = {f"{float(p):.2f}": [] for p in candidate_progress}
+    per_p_l1 = {_key(p): [] for p in eff_candidates}
+    per_p_hf = {_key(p): [] for p in eff_candidates}
+    per_p_trig = {_key(p): [] for p in eff_candidates}
     out_path = Path(out_dir).resolve() if out_dir else None
     if out_path:
         out_path.mkdir(parents=True, exist_ok=True)
+
+    policy = (
+        ReflectionPolicy(ReflectionPolicyConfig(confidence_threshold=float(confidence_threshold), compact_schema=True))
+        if observer is not None
+        else None
+    )
 
     import numpy as np
 
     for idx, prompt in enumerate(prompts):
         cond = generator_adapter.encode_prompt(prompt)
-        z0 = generator_adapter.sample_initial_noise(seed=int(seed) + idx)
+        p_seed = int(seeds[idx]) if seeds is not None else int(seed) + idx
+        z0 = generator_adapter.sample_initial_noise(seed=p_seed)
 
         # Full native target for preview-to-final alignment measurement
         state_0, _ = generator_adapter.sample_until(
-            z0, float(candidate_progress[0]), cond, null_cond, guidance_scale, cfg_interval=cfg_interval, return_clean_at_end=False
+            z0, float(eff_candidates[0]), cond, null_cond, guidance_scale, cfg_interval=cfg_interval, return_clean_at_end=False
         )
         final_latent = generator_adapter.continue_native(state_0, cond, null_cond, guidance_scale, cfg_interval=cfg_interval)
         final_img = generator_adapter.decode_preview(final_latent)
@@ -95,8 +135,8 @@ def probe_read_progress(
 
         tiles = [(final_img, "NATIVE_FINAL")]
         curr_state = state_0
-        for p_idx, p in enumerate(candidate_progress):
-            pf = float(p)
+        for p_idx, pf in enumerate(eff_candidates):
+            k = _key(pf)
             if p_idx > 0:
                 curr_state, _ = generator_adapter.sample_until(
                     curr_state.tensor,
@@ -114,19 +154,36 @@ def probe_read_progress(
             prev_arr = np.asarray(prev_img, dtype=np.float32) / 127.5 - 1.0
             l1 = float(np.abs(prev_arr - final_arr).mean())
             hf = compute_hf_grad(torch.from_numpy(prev_arr).permute(2, 0, 1))
-            per_p_l1[f"{pf:.2f}"].append(l1)
-            per_p_hf[f"{pf:.2f}"].append(hf)
-            tiles.append((prev_img, f"PREVIEW p={pf:.2f} (L1={l1:.3f})"))
+            per_p_l1[k].append(l1)
+            per_p_hf[k].append(hf)
+            trig_tag = ""
+            if policy is not None and observer is not None:
+                dec = policy.reflect(observer, prev_img, prompt)
+                trig = int(dec.outcome == "edit" and bool(dec.instruction))
+                per_p_trig[k].append(trig)
+                trig_tag = f" T={trig}"
+            tiles.append((prev_img, f"s{step_summary[k]['prefix_steps']} p={pf:.3f} L1={l1:.3f}{trig_tag}"))
 
         if out_path:
             save_strip(tiles, out_path / f"probe_{idx:02d}.jpg")
 
-    for key in step_summary:
-        step_summary[key]["mean_preview_to_final_l1"] = round(sum(per_p_l1[key]) / max(len(per_p_l1[key]), 1), 4)
-        step_summary[key]["mean_preview_hf_grad"] = round(sum(per_p_hf[key]) / max(len(per_p_hf[key]), 1), 5)
+    for k in step_summary:
+        step_summary[k]["mean_preview_to_final_l1"] = round(sum(per_p_l1[k]) / max(len(per_p_l1[k]), 1), 4)
+        step_summary[k]["mean_preview_hf_grad"] = round(sum(per_p_hf[k]) / max(len(per_p_hf[k]), 1), 5)
+        if per_p_trig[k]:
+            trigs = per_p_trig[k]
+            step_summary[k]["vlm_trigger_rate"] = round(100.0 * sum(trigs) / len(trigs), 2)
+            if native_correct_labels is not None and len(native_correct_labels) == len(trigs):
+                fails = [t for t, y in zip(trigs, native_correct_labels) if int(y) == 0]
+                passes = [t for t, y in zip(trigs, native_correct_labels) if int(y) == 1]
+                if fails:
+                    step_summary[k]["vlm_fail_recall_pct"] = round(100.0 * sum(fails) / len(fails), 2)
+                if passes:
+                    step_summary[k]["vlm_pass_fp_pct"] = round(100.0 * sum(passes) / len(passes), 2)
 
     report = {
         "total_native_steps": total_steps,
+        "lookahead_steps": int(lookahead_steps),
         "num_prompts": len(prompts),
         "candidates": step_summary,
     }

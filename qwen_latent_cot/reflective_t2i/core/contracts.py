@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import contextlib
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Literal
+from typing import Any, Iterator, Literal, Sequence
 
 from PIL import Image
 import torch
@@ -16,6 +16,7 @@ ReflectionOutcome = Literal["satisfied", "edit", "gated_noop"]
 EditAction = Literal["none", "add", "remove", "attr", "move", "other"]
 AnchorMode = Literal["conditional_native", "empty_native"]
 ConditionMode = Literal["feedback_only", "native_prompt_plus_feedback"]
+KeepBestMode = Literal["none", "r2_only", "r1_and_r2"]
 
 
 @dataclass
@@ -63,11 +64,22 @@ class ReflectionDecision:
 
 
 @dataclass
+class PairwiseJudgeDecision:
+    """Zero-train pairwise comparison outcome between previous (A) and candidate (B) images."""
+
+    winner: Literal["A", "B"]
+    reason: str = ""
+    rolled_back: bool = False
+    round_idx: int = 1
+    raw: str = ""
+
+
+@dataclass
 class TransitionResult:
     """Output of Window-Bounded Flow Bridge state correction."""
 
     state: LatentState
-    clean_target_est: torch.Tensor
+    clean_target_est: torch.Tensor | None = None
     clean_source_est: torch.Tensor | None = None
     eps_anchor: torch.Tensor | None = None
     telemetry: dict[str, Any] = field(default_factory=dict)
@@ -100,6 +112,26 @@ class ObserverBackend(ABC):
         temperature: float = 0.0,
     ) -> str:
         """Run deterministic VLM inference on a single image + prompt."""
+
+    def query_images(
+        self,
+        images: Sequence[Image.Image],
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        max_new_tokens: int = 384,
+        temperature: float = 0.0,
+    ) -> str:
+        """Optional multi-image VLM query (required for zero-train pairwise Keep-Best)."""
+        if len(images) == 1:
+            return self.query_image(
+                images[0],
+                prompt,
+                system_prompt=system_prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+            )
+        raise NotImplementedError("Multi-image query is not implemented for this ObserverBackend")
 
     def query_text(
         self,

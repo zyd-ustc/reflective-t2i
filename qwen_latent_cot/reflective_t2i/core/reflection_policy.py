@@ -6,11 +6,11 @@ from dataclasses import dataclass, replace
 import json
 import math
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from PIL import Image
 
-from .contracts import EditAction, ObserverBackend, ReflectionDecision
+from .contracts import EditAction, ObserverBackend, PairwiseJudgeDecision, ReflectionDecision
 
 VALID_EDIT_ACTIONS: frozenset[str] = frozenset({"none", "add", "remove", "attr", "move", "other"})
 
@@ -43,11 +43,49 @@ STRUCTURED_AUDIT_TEMPLATE = (
 
 COMPACT_AUDIT_TEMPLATE = (
     "Target prompt: {prompt}\n\n"
+    "Check ONLY explicit constraints stated in the target prompt (objects, exact counts, colors/attributes, relative positions). "
+    "Do NOT invent unrequested details or nitpick rough early-preview textures/spelling unless the prompt explicitly specifies text.\n"
     "Return ONLY minified JSON (no extra prose) with these exact keys:\n"
-    '{{"counts":{{"<obj>":<int>}},"match":<true|false>,"action":"<none|add|remove|attr|move|other>",'
-    '"instruction":"<one concise single-action edit instruction; empty if match>",'
-    '"rewrite":"<clean declarative target prompt describing desired image; empty if match>",'
-    '"conf":<float 0..1>}}'
+    '{{"counts":{{"<obj>":<int>}},'
+    '"issue":"<one short concrete discrepancy vs prompt; empty if match>",'
+    '"match":<true|false>,'
+    '"action":"<none|add|remove|attr|move|other>",'
+    '"instruction":"<one specific imperative specifying WHICH object and WHERE to place/move/edit it; empty if match>",'
+    '"rewrite":"<clean declarative target prompt matching the original prompt; empty if match>",'
+    '"conf":<float 0..1>}}\n'
+    "Rules:\n"
+    "- If all prompt constraints are already satisfied (even if rough/noisy preview), set issue='', match=true, action='none', instruction='', rewrite=''.\n"
+    "- Never output a no-op edit (e.g. changing X to X) or invent attributes not in the target prompt.\n"
+    "- For add/move/remove/attr, explicitly anchor WHICH object and WHERE (e.g. 'Add one red apple to the right of the bowl', 'Move the dog above the bench', 'Remove the extra wine glass on the left', 'Recolor the ceramic cup on the right from blue to yellow')."
+)
+
+STATEFUL_HISTORY_BLOCK = (
+    "\n\nRound-1 edit(s) already applied to produce this image:\n"
+    "{history}\n"
+    "First inspect the CURRENT image neutrally against the target prompt:\n"
+    "1. If the image NOW satisfies all explicit constraints in the target prompt, "
+    "set issue='', match=true, action='none', instruction='', rewrite=''.\n"
+    "2. If a DIFFERENT defect remains, target that remaining defect directly.\n"
+    "3. If the SAME defect targeted by Round-1 STILL remains, do NOT copy the Round-1 wording verbatim; "
+    "instead REFINE and SPECIFY it with concrete visual details from the current image "
+    "(exact empty space/landmark for placement, or exact appearance/position of the object to move/remove/recolor) "
+    "so Round-2 succeeds.\n"
+    "Keep `instruction` a single concise executable imperative (<= 16 words; no multi-clause lists)."
+)
+
+PAIRWISE_JUDGE_SYSTEM = (
+    "You are a strict, impartial visual comparator for text-to-image generation. "
+    "Given a target prompt and two candidate images (Image A and Image B), decide which image better satisfies the prompt."
+)
+
+PAIRWISE_JUDGE_TEMPLATE = (
+    "Target prompt: {prompt}\n\n"
+    "Compare Image A (first) and Image B (second):\n"
+    "1. Primary criterion: Which image satisfies MORE explicit constraints in the target prompt "
+    "(required objects, exact counts, colors/attributes, relative spatial positions)?\n"
+    "2. Secondary criterion (if both satisfy the prompt equally well): Which image has cleaner, more natural "
+    "visual quality (less blur, no ghosting/double objects, no harsh pasted seams or distortion)?\n"
+    'Return ONLY minified JSON: {{"winner":"A"|"B","reason":"<short 5-15 word reason>"}}'
 )
 
 
@@ -97,15 +135,23 @@ def classify_action(instruction: str, declared: str | None = None) -> EditAction
 
 
 def compile_concise_imperative(instruction: str) -> str:
-    """Normalize an edit instruction into a single concise atomic sentence."""
+    """Normalize an edit instruction while preserving compound clauses and decimals."""
     text = " ".join(str(instruction or "").split()).strip()
     if not text:
         return ""
-    # Take the first atomic sentence and strip generic trailing preservation boilerplate.
-    first_sent = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0].strip()
-    cleaned = re.sub(r"[;,.]?\s*keep\s+everything\s+else\s+unchanged\.?$", "", first_sent, flags=re.I).strip(" ,.;:")
+    cleaned = re.sub(
+        r"\s*[;,]?\s*keep\s+everything\s+else\s+unchanged\b",
+        "",
+        text,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"\s+([.!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\.\s*\.", ".", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;:")
     if not cleaned:
         return ""
+    if cleaned[-1] in ".!?":
+        return cleaned
     return f"{cleaned}."
 
 
@@ -113,7 +159,7 @@ def compile_concise_imperative(instruction: str) -> str:
 class ReflectionPolicyConfig:
     confidence_threshold: float = 0.75
     compact_schema: bool = True
-    max_new_tokens: int = 144
+    max_new_tokens: int = 192
     temperature: float = 0.0
 
 
@@ -128,12 +174,25 @@ class ReflectionPolicy:
         observer: ObserverBackend,
         preview_image: Image.Image,
         original_prompt: str,
+        *,
+        previous_attempts: Sequence[str] = (),
     ) -> ReflectionDecision:
         audit_tmpl = COMPACT_AUDIT_TEMPLATE if self.config.compact_schema else STRUCTURED_AUDIT_TEMPLATE
-        audit_max_tok = min(int(self.config.max_new_tokens), 144) if self.config.compact_schema else int(self.config.max_new_tokens)
+        audit_max_tok = int(self.config.max_new_tokens)
+        prev_list: list[str] = []
+        seen_prev: set[str] = set()
+        for item in previous_attempts or ():
+            clean_item = " ".join(str(item or "").split()).strip()
+            if clean_item and clean_item.lower() not in seen_prev:
+                seen_prev.add(clean_item.lower())
+                prev_list.append(clean_item)
+        user_prompt = audit_tmpl.format(prompt=original_prompt)
+        if prev_list:
+            history_lines = "\n".join(f"- {it}" for it in prev_list)
+            user_prompt = user_prompt + STATEFUL_HISTORY_BLOCK.format(history=history_lines)
         raw_text = observer.query_image(
             preview_image,
-            audit_tmpl.format(prompt=original_prompt),
+            user_prompt,
             system_prompt=STRUCTURED_AUDIT_SYSTEM,
             max_new_tokens=audit_max_tok,
             temperature=self.config.temperature,
@@ -145,10 +204,10 @@ class ReflectionPolicy:
                 action="none",
                 confidence=0.0,
                 gated_by="failed_json_parse",
-                raw={"audit_raw": raw_text},
+                raw={"audit_raw": raw_text, "previous_attempts": prev_list},
             )
 
-        raw_payload = {"audit": parsed, "audit_raw": raw_text}
+        raw_payload = {"audit": parsed, "audit_raw": raw_text, "previous_attempts": prev_list}
         obs_payload = parsed.get("observed_objects") if "observed_objects" in parsed else parsed.get("counts", {})
         obs_summary = json.dumps(obs_payload, ensure_ascii=False)
 
@@ -266,3 +325,44 @@ class ReflectionPolicy:
                 gated_instruction=instruction,
             )
         return decision
+
+    def choose_better(
+        self,
+        observer: ObserverBackend,
+        image_a: Image.Image,
+        image_b: Image.Image,
+        original_prompt: str,
+        *,
+        round_idx: int = 1,
+        max_new_tokens: int = 48,
+    ) -> PairwiseJudgeDecision:
+        """Zero-train pairwise comparator returning winner ('A'=keep previous, 'B'=accept candidate)."""
+        raw_text = observer.query_images(
+            [image_a, image_b],
+            PAIRWISE_JUDGE_TEMPLATE.format(prompt=original_prompt),
+            system_prompt=PAIRWISE_JUDGE_SYSTEM,
+            max_new_tokens=int(max_new_tokens),
+            temperature=self.config.temperature,
+        )
+        parsed = _extract_json_object(raw_text)
+        winner = "A"
+        reason = ""
+        if parsed is not None:
+            raw_w = str(parsed.get("winner") or "").strip().upper()
+            if raw_w in ("A", "IMAGE A"):
+                winner = "A"
+            elif raw_w in ("B", "IMAGE B"):
+                winner = "B"
+            reason = " ".join(str(parsed.get("reason") or "").split()).strip()
+        else:
+            cleaned = _strip_think(raw_text)
+            m = re.search(r'"winner"\s*:\s*"?(A|B)\b', cleaned, flags=re.I)
+            if m:
+                winner = m.group(1).upper()
+        return PairwiseJudgeDecision(
+            winner="A" if winner == "A" else "B",
+            reason=reason,
+            rolled_back=(winner == "A"),
+            round_idx=int(round_idx),
+            raw=raw_text,
+        )

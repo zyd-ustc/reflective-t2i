@@ -7,9 +7,9 @@ Convention across reflective_t2i_v1:
   - v_to_clean = dz_p / dp = x_0 - eps_scaled = (x_0 - z_p) / (1 - p)
 
 Supported native generator prediction parameterizations:
-  - "clean_x"    : network directly predicts x_0 (SenseNova-U1.5 fm_head)
+  - "clean_x"    : network directly predicts x_0
   - "v_to_clean" : network predicts v = x_0 - eps (Z-Image S3-DiT)
-  - "v_to_noise" : network predicts v = eps - x_0 (Diffusers SD3.5 / FLUX FlowMatch)
+  - "v_to_noise" : network predicts v = eps - x_0 (Diffusers SD3.5 FlowMatch)
 """
 
 from __future__ import annotations
@@ -150,7 +150,7 @@ class LinearFlowGeometry:
         eta: float = 0.0,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        """Project clean estimate onto native noisy manifold at p_out with optional CPS noise refresh."""
+        """Project clean estimate onto native noisy manifold at p_out with optional noise refresh."""
         eta_f = float(eta)
         if not 0.0 <= eta_f <= 1.0:
             raise ValueError(f"eta must lie in [0, 1], got {eta}")
@@ -164,21 +164,6 @@ class LinearFlowGeometry:
             )
             eps_eff = math.sqrt(max(0.0, 1.0 - eta_f * eta_f)) * eps_eff + eta_f * xi
         return self.interpolate(x_clean, eps_eff, p_out)
-
-    def cps_step(
-        self,
-        z_curr: torch.Tensor,
-        p_curr: float | torch.Tensor,
-        p_next: float | torch.Tensor,
-        x_pred: torch.Tensor,
-        *,
-        eta: float = 0.5,
-        generator: torch.Generator | None = None,
-    ) -> torch.Tensor:
-        """Coefficients-preserving sampling step advancing p_curr -> p_next."""
-        eps_est = self.extract_eps_anchor(z_curr, p_curr, x_pred)
-        sin_term = math.sin(max(0.0, min(1.0, float(eta))) * math.pi * 0.5)
-        return self.compose_state(x_pred, eps_est, p_next, eta=sin_term, generator=generator)
 
     def manifold_preserving_rewind(
         self,
@@ -204,33 +189,6 @@ class LinearFlowGeometry:
         return alpha * z_p0.float() + beta * xi
 
     @staticmethod
-    def calibrate_channel_std(
-        x: torch.Tensor,
-        target_std: torch.Tensor | list[float] | tuple[float, ...],
-        *,
-        min_scale: float = 1.0,
-        max_scale: float = 1.8,
-        eps: float = 1e-6,
-    ) -> tuple[torch.Tensor, float]:
-        """Upward-only per-channel spatial variance calibration against a native channel-std prior."""
-        xf = x.float()
-        if xf.ndim < 3:
-            raise ValueError(f"Expected tensor with spatial dims (ndim >= 3), got shape {tuple(xf.shape)}")
-        ref = torch.as_tensor(target_std, device=xf.device, dtype=torch.float32)
-        if ref.ndim == 0:
-            ref = ref.view(1, 1, *([1] * (xf.ndim - 2)))
-        elif ref.ndim == 1:
-            if ref.numel() != xf.shape[1]:
-                raise ValueError(f"target_std length ({ref.numel()}) != channel count ({xf.shape[1]})")
-            ref = ref.view(1, -1, *([1] * (xf.ndim - 2)))
-        spatial_dims = tuple(range(2, xf.ndim))
-        mu = xf.mean(dim=spatial_dims, keepdim=True)
-        std = xf.std(dim=spatial_dims, keepdim=True)
-        ratio = float((std / ref.clamp_min(eps)).mean().item())
-        scale = (ref / (std + eps)).clamp(min=float(min_scale), max=float(max_scale))
-        return ((xf - mu) * scale + mu).to(dtype=x.dtype), ratio
-
-    @staticmethod
     def trust_region_clip(
         delta: torch.Tensor,
         reference: torch.Tensor,
@@ -238,80 +196,14 @@ class LinearFlowGeometry:
         *,
         eps: float = 1e-8,
     ) -> torch.Tensor:
-        """CorrFlow-style per-sample RMS trust-region clamping on edit displacement delta."""
+        """Per-sample global RMS trust-region clamping of guided velocity delta against reference."""
         rho_f = float(rho)
         if rho_f <= 0.0:
             return delta
         df = delta.float()
         rf = reference.float()
         dims = tuple(range(1, df.ndim))
-        d_rms = df.square().mean(dim=dims, keepdim=True).sqrt()
         r_rms = rf.square().mean(dim=dims, keepdim=True).sqrt()
+        d_rms = df.square().mean(dim=dims, keepdim=True).sqrt()
         scale = (rho_f * r_rms / (d_rms + eps)).clamp(max=1.0)
         return (df * scale).to(dtype=delta.dtype)
-
-    @staticmethod
-    def spatial_diff_mask(
-        x_edited: torch.Tensor,
-        x_ref: torch.Tensor,
-        *,
-        kernel_size: int = 5,
-        gain: float = 1.6,
-        eps: float = 1e-6,
-    ) -> torch.Tensor:
-        """Self-guided smooth spatial mask M in [0, 1]^(B,1,H,W) highlighting edited regions."""
-        diff = (x_edited.float() - x_ref.float()).square().mean(dim=1, keepdim=True).sqrt()
-        k = max(1, int(kernel_size) | 1)
-        if k > 1 and diff.ndim == 4 and min(diff.shape[-2], diff.shape[-1]) >= k:
-            pad = k // 2
-            for _ in range(2):
-                diff = torch.nn.functional.avg_pool2d(
-                    torch.nn.functional.pad(diff, (pad, pad, pad, pad), mode="replicate"),
-                    kernel_size=k,
-                    stride=1,
-                )
-        spatial_dims = tuple(range(2, diff.ndim))
-        ref_scale = x_ref.float().std(dim=tuple(range(1, x_ref.ndim)), keepdim=True).clamp_min(0.25)
-        mean_diff = diff.mean(dim=spatial_dims, keepdim=True)
-        denom = torch.maximum(mean_diff * 2.0, ref_scale * 0.45).clamp_min(eps)
-        return (float(gain) * diff / denom).clamp(0.0, 1.0)
-
-    @staticmethod
-    def calibrate_self_referenced_std(
-        x_edited: torch.Tensor,
-        x_ref: torch.Tensor,
-        mask: torch.Tensor | None = None,
-        *,
-        min_scale: float = 1.0,
-        max_scale: float = 1.45,
-        eps: float = 1e-6,
-    ) -> tuple[torch.Tensor, float]:
-        """Restore collapsed spatial std against the same image's own native reference `x_ref`."""
-        xe = x_edited.float()
-        xr = x_ref.float()
-        spatial_dims = tuple(range(2, xe.ndim))
-        mu_e = xe.mean(dim=spatial_dims, keepdim=True)
-        std_e = xe.std(dim=spatial_dims, keepdim=True)
-        std_r = xr.std(dim=spatial_dims, keepdim=True)
-        ratio = float((std_e / std_r.clamp_min(eps)).mean().item())
-        scale = (std_r / (std_e + eps)).clamp(min=float(min_scale), max=float(max_scale))
-        x_cal = (xe - mu_e) * scale + mu_e
-        if mask is not None:
-            m = mask.to(device=xe.device, dtype=torch.float32)
-            x_cal = m * x_cal + (1.0 - m) * xe
-        return x_cal.to(dtype=x_edited.dtype), ratio
-
-    @staticmethod
-    def variance_preserving_noise_blend(
-        eps_anchor: torch.Tensor,
-        eps_fresh: torch.Tensor,
-        mask: torch.Tensor,
-        *,
-        eps: float = 1e-8,
-    ) -> torch.Tensor:
-        """Blend anchor background noise and fresh edit-region noise with exact unit-scale variance."""
-        m = mask.to(device=eps_anchor.device, dtype=torch.float32).clamp(0.0, 1.0)
-        w_anc = 1.0 - m
-        w_fr = m
-        norm = (w_anc.square() + w_fr.square()).clamp_min(eps).sqrt()
-        return (w_anc * eps_anchor.float() + w_fr * eps_fresh.float()) / norm

@@ -1,8 +1,8 @@
-"""Model-agnostic ReflectiveT2IPipeline supporting all 5 causal arms (A-E) with unified state transition and NFE accounting."""
+"""Model-agnostic ReflectiveT2IPipeline supporting causal arms (A-E) with decoupled observation/editing and exact NFE accounting."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import time
 from typing import Any, Literal
 
@@ -11,6 +11,7 @@ import torch
 from .contracts import (
     ConditionBundle,
     ConditionMode,
+    KeepBestMode,
     LatentState,
     ObserverBackend,
     PipelineResult,
@@ -36,7 +37,6 @@ def _format_nfe_telemetry(
     prefix_nfe: int = 0,
     preview_nfe: int = 0,
     bridge_nfe: int = 0,
-    restart_draft_nfe: int = 0,
     tail_nfe: int = 0,
 ) -> dict[str, Any]:
     return {
@@ -44,7 +44,6 @@ def _format_nfe_telemetry(
         "prefix_nfe": int(prefix_nfe),
         "preview_nfe": int(preview_nfe),
         "bridge_nfe": int(bridge_nfe),
-        "restart_draft_nfe": int(restart_draft_nfe),
         "tail_nfe": int(tail_nfe),
         "total_nfe": int(total_hook["total"]),
         "base_nfe": int(total_hook["base"]),
@@ -55,30 +54,33 @@ def _format_nfe_telemetry(
 @dataclass
 class PipelineConfig:
     read_progress: float = 0.24
-    stop_progress: float = 0.32
-    lookahead_steps: int = 2
-    lookahead_use_heun: bool = False
+    stop_progress: float = 0.16
+    lookahead_steps: int = 3
     reuse_preview_step: bool = True
     guidance_scale: float = 4.0
     cfg_interval: tuple[float, float] = (0.0, 0.80)
     max_corrections: int = 2
-    escalation_rewind_progress: float | None = None
     condition_mode: ConditionMode = "native_prompt_plus_feedback"
     concise_imperative: bool = True
     use_rewrite_in_tail: bool = True
-    transition: TransitionConfig = field(
-        default_factory=lambda: TransitionConfig(
-            read_progress=0.24,
-            stop_progress=0.32,
-            rewind_progress=0.14,
-            restart_progress=None,
-        )
-    )
+    stateful_r2: bool = True
+    keep_best_mode: KeepBestMode = "r2_only"
+    keep_best_max_tokens: int = 48
+    transition: TransitionConfig = field(default_factory=TransitionConfig)
     reflection: ReflectionPolicyConfig = field(default_factory=ReflectionPolicyConfig)
 
 
 class ReflectiveT2IPipeline:
-    """Unified action-label-free, seed-preserving Generate -> Preview -> Reflect -> Correct -> Continue loop."""
+    """Action-free closed-loop pipeline with Observation–Editing Noise-Level Decoupling.
+
+    Flow:
+      1. High-SNR observation at `read_progress` (e.g. `p0 = 0.24`) with 3-step cached lookahead preview.
+      2. Compact VLM visual audit (single pass, no CoT) -> early exit from cached `z_{p_next}` if satisfied.
+      3. Manifold-preserving rewind (`p0 -> rewind_progress = 0.06`) -> early-window Flow Bridge LoRA
+         (`[0.06, 0.16]`) -> frozen native tail (`0.16 -> 1.0`).
+      4. Optional Round-2 closed-loop verification with stateful <=16-word refinement, fresh-noise
+         re-projection to `p0`, and conservative zero-train pairwise Keep-Best (`r2_only`).
+    """
 
     def __init__(
         self,
@@ -124,7 +126,7 @@ class ReflectiveT2IPipeline:
 
     def _lookahead_preview(
         self,
-        state,
+        state: LatentState,
         orig_cond: ConditionBundle,
         null_cond: ConditionBundle | None,
     ):
@@ -136,7 +138,6 @@ class ReflectiveT2IPipeline:
             cfg.guidance_scale,
             steps=cfg.lookahead_steps,
             cfg_interval=cfg.cfg_interval,
-            use_heun=bool(cfg.lookahead_use_heun),
         )
 
     @torch.no_grad()
@@ -193,10 +194,10 @@ class ReflectiveT2IPipeline:
                     },
                 )
 
-            # Shared native prefix 0 -> p0 (computed once, never resampled from p=0 in Arm C)
+            # Shared native prefix 0 -> p0
             t_pref0 = time.perf_counter()
             with track_adapter_nfe(self.generator) as pref_hook:
-                state, cached_clean = self.generator.sample_until(
+                state, _ = self.generator.sample_until(
                     z_init,
                     p0,
                     orig_cond,
@@ -212,7 +213,7 @@ class ReflectiveT2IPipeline:
             decisions: list[ReflectionDecision] = []
             transitions = []
 
-            # Arm B: Outer-loop VLM + Prompt Rewrite + Resample
+            # Arm B: Outer-loop VLM + Prompt Rewrite + Independent-Seed Resample
             if arm == "B_rewrite_resample":
                 if self.observer is None:
                     raise ValueError("Arm B_rewrite_resample requires an ObserverBackend")
@@ -224,8 +225,9 @@ class ReflectiveT2IPipeline:
                 with track_adapter_nfe(self.generator) as tail_hook:
                     if decision.outcome == "edit" and decision.target_rewrite:
                         rewritten_cond = self.generator.encode_prompt(decision.target_rewrite)
+                        z_resample = self.generator.sample_initial_noise(seed=int(seed) + 1000)
                         state_rw, _ = self.generator.sample_until(
-                            z_init.clone(),
+                            z_resample,
                             p0,
                             rewritten_cond,
                             null_cond,
@@ -262,211 +264,15 @@ class ReflectiveT2IPipeline:
                     },
                 )
 
-            # Optional two-stage forward-then-rewind escalation when escalation_rewind_progress is set
-            use_escalation = (
-                arm == "C_reflective"
-                and cfg.escalation_rewind_progress is not None
-                and float(cfg.escalation_rewind_progress) < p0 - 1e-6
-            )
-            if use_escalation:
-                if self.observer is None:
-                    raise ValueError("Arm C_reflective requires an ObserverBackend")
-                state_p0 = state.detach_clone()
-                t_prev0 = time.perf_counter()
-                with track_adapter_nfe(self.generator) as prev_hook:
-                    if cfg.reuse_preview_step and not cfg.lookahead_use_heun:
-                        preview, next_native_state, cached_p0 = self.generator.lookahead_preview_with_cache(
-                            state_p0,
-                            orig_cond,
-                            null_cond,
-                            cfg.guidance_scale,
-                            steps=cfg.lookahead_steps,
-                            cfg_interval=cfg.cfg_interval,
-                        )
-                        cached_clean = cached_p0
-                    else:
-                        preview = self._lookahead_preview(state_p0, orig_cond, null_cond)
-                        next_native_state = state_p0
-                preview_sec = time.perf_counter() - t_prev0
-                previews.append(preview)
-
-                t_v1 = time.perf_counter()
-                decision = self.policy.reflect(self.observer, preview, prompt)
-                vlm1_sec = time.perf_counter() - t_v1
-                decisions.append(decision)
-
-                if decision.outcome != "edit" or not decision.instruction:
-                    t_tail0 = time.perf_counter()
-                    with track_adapter_nfe(self.generator) as tail_hook:
-                        final_tensor = self.generator.continue_native(
-                            next_native_state,
-                            orig_cond,
-                            null_cond,
-                            cfg.guidance_scale,
-                            cfg_interval=cfg.cfg_interval,
-                        )
-                    final_img = self.generator.decode_preview(final_tensor)
-                    tail_sec = time.perf_counter() - t_tail0
-                    return PipelineResult(
-                        image=final_img,
-                        final_tensor=final_tensor,
-                        preview_images=previews,
-                        decisions=decisions,
-                        transitions=transitions,
-                        arm=arm,
-                        telemetry={
-                            "wall_seconds": round(time.perf_counter() - t_start, 4),
-                            "triggered": False,
-                            "escalated": False,
-                            "num_corrections": 0,
-                            "nfe": _format_nfe_telemetry(
-                                total_nfe_hook,
-                                prefix_nfe=prefix_nfe,
-                                preview_nfe=prev_hook["total"],
-                                tail_nfe=tail_hook["total"],
-                            ),
-                            "stage_timings": {
-                                "prefix_sec": round(prefix_sec, 4),
-                                "preview_sec": round(preview_sec, 4),
-                                "vlm_1_sec": round(vlm1_sec, 4),
-                                "tail_sec": round(tail_sec, 4),
-                            },
-                        },
-                    )
-
-                t_f0 = time.perf_counter()
-                fwd_transition = IsochronicTransitionV2(replace(cfg.transition, rewind_progress=None))
-                edit_cond = self._build_edit_condition(prompt, decision)
-                tail_cond_1 = self._resolve_tail_condition(prompt, orig_cond, decision)
-                tr_fwd = fwd_transition.apply(
-                    self.generator,
-                    state_p0,
-                    edit_cond,
-                    orig_cond,
-                    null_cond,
-                    tail_cond=tail_cond_1,
-                    cached_native_clean=cached_clean,
-                    generator=torch.Generator(device="cpu").manual_seed(int(seed) * 97),
-                    native_guidance_scale=cfg.guidance_scale,
-                    native_cfg_interval=cfg.cfg_interval,
-                )
-                transitions.append(tr_fwd)
-                with track_adapter_nfe(self.generator) as tail1_hook:
-                    fwd_tensor = self.generator.continue_native(
-                        tr_fwd.state,
-                        tail_cond_1,
-                        null_cond,
-                        cfg.guidance_scale,
-                        cfg_interval=cfg.cfg_interval,
-                    )
-                fwd_img = self.generator.decode_preview(fwd_tensor)
-                fwd_sec = time.perf_counter() - t_f0
-                previews.append(fwd_img)
-
-                t_v2 = time.perf_counter()
-                verify_decision = self.policy.reflect(self.observer, fwd_img, prompt)
-                vlm2_sec = time.perf_counter() - t_v2
-                decisions.append(verify_decision)
-                if verify_decision.outcome != "edit" or not verify_decision.instruction:
-                    return PipelineResult(
-                        image=fwd_img,
-                        final_tensor=fwd_tensor,
-                        preview_images=previews,
-                        decisions=decisions,
-                        transitions=transitions,
-                        arm=arm,
-                        telemetry={
-                            "wall_seconds": round(time.perf_counter() - t_start, 4),
-                            "triggered": True,
-                            "escalated": False,
-                            "num_corrections": 1,
-                            "nfe": _format_nfe_telemetry(
-                                total_nfe_hook,
-                                prefix_nfe=prefix_nfe,
-                                preview_nfe=prev_hook["total"],
-                                bridge_nfe=tr_fwd.telemetry["bridge_nfe"],
-                                restart_draft_nfe=tr_fwd.telemetry["draft_nfe"],
-                                tail_nfe=tail1_hook["total"],
-                            ),
-                            "stage_timings": {
-                                "prefix_sec": round(prefix_sec, 4),
-                                "preview_sec": round(preview_sec, 4),
-                                "vlm_1_sec": round(vlm1_sec, 4),
-                                "fwd_sec": round(fwd_sec, 4),
-                                "vlm_2_sec": round(vlm2_sec, 4),
-                            },
-                        },
-                    )
-
-                t_r0 = time.perf_counter()
-                edit_cond_2 = self._build_edit_condition(prompt, verify_decision)
-                tail_cond_2 = self._resolve_tail_condition(prompt, orig_cond, verify_decision)
-                rew_transition = IsochronicTransitionV2(
-                    replace(cfg.transition, rewind_progress=float(cfg.escalation_rewind_progress))
-                )
-                tr_rew = rew_transition.apply(
-                    self.generator,
-                    state_p0,
-                    edit_cond_2,
-                    orig_cond,
-                    null_cond,
-                    tail_cond=tail_cond_2,
-                    cached_native_clean=cached_clean,
-                    generator=torch.Generator(device="cpu").manual_seed(int(seed) * 97 + 1),
-                    native_guidance_scale=cfg.guidance_scale,
-                    native_cfg_interval=cfg.cfg_interval,
-                )
-                transitions.append(tr_rew)
-                with track_adapter_nfe(self.generator) as tail2_hook:
-                    final_tensor = self.generator.continue_native(
-                        tr_rew.state,
-                        tail_cond_2,
-                        null_cond,
-                        cfg.guidance_scale,
-                        cfg_interval=cfg.cfg_interval,
-                    )
-                final_img = self.generator.decode_preview(final_tensor)
-                rewind_sec = time.perf_counter() - t_r0
-                return PipelineResult(
-                    image=final_img,
-                    final_tensor=final_tensor,
-                    preview_images=previews,
-                    decisions=decisions,
-                    transitions=transitions,
-                    arm=arm,
-                    telemetry={
-                        "wall_seconds": round(time.perf_counter() - t_start, 4),
-                        "triggered": True,
-                        "escalated": True,
-                        "num_corrections": 2,
-                        "nfe": _format_nfe_telemetry(
-                            total_nfe_hook,
-                            prefix_nfe=prefix_nfe,
-                            preview_nfe=prev_hook["total"],
-                            bridge_nfe=sum(t.telemetry["bridge_nfe"] for t in transitions),
-                            restart_draft_nfe=sum(t.telemetry["draft_nfe"] for t in transitions),
-                            tail_nfe=tail1_hook["total"] + tail2_hook["total"],
-                        ),
-                        "stage_timings": {
-                            "prefix_sec": round(prefix_sec, 4),
-                            "preview_sec": round(preview_sec, 4),
-                            "vlm_1_sec": round(vlm1_sec, 4),
-                            "fwd_sec": round(fwd_sec, 4),
-                            "vlm_2_sec": round(vlm2_sec, 4),
-                            "rewind_sec": round(rewind_sec, 4),
-                        },
-                    },
-                )
-
-            # Canonical Unified Action-Free, Seed-Preserving State-Transition Loop for Arm C
+            # Arm C: Unified Action-Free Reflective Closed-Loop Pipeline
             if arm == "C_reflective":
                 if self.observer is None:
                     raise ValueError("Arm C_reflective requires an ObserverBackend")
                 state_p0 = state.detach_clone()
                 t_prev0 = time.perf_counter()
                 with track_adapter_nfe(self.generator) as prev_hook:
-                    if cfg.reuse_preview_step and not cfg.lookahead_use_heun:
-                        preview, next_native_state, cached_p0 = self.generator.lookahead_preview_with_cache(
+                    if cfg.reuse_preview_step:
+                        preview, next_native_state, _ = self.generator.lookahead_preview_with_cache(
                             state_p0,
                             orig_cond,
                             null_cond,
@@ -474,11 +280,9 @@ class ReflectiveT2IPipeline:
                             steps=cfg.lookahead_steps,
                             cfg_interval=cfg.cfg_interval,
                         )
-                        cached_clean = cached_p0
                     else:
                         preview = self._lookahead_preview(state_p0, orig_cond, null_cond)
                         next_native_state = state_p0
-                        cached_p0 = cached_clean
                 preview_sec = time.perf_counter() - t_prev0
                 previews.append(preview)
 
@@ -509,7 +313,6 @@ class ReflectiveT2IPipeline:
                         telemetry={
                             "wall_seconds": round(time.perf_counter() - t_start, 4),
                             "triggered": False,
-                            "escalated": False,
                             "num_corrections": 0,
                             "nfe": _format_nfe_telemetry(
                                 total_nfe_hook,
@@ -526,37 +329,33 @@ class ReflectiveT2IPipeline:
                         },
                     )
 
-                ref_clean = (
-                    cached_p0
-                    if cached_p0 is not None
-                    else self.generator.predict_clean(state_p0.tensor, p0, orig_cond, use_corrector=False)
-                )
-                eps_anchor = self.generator.geometry.extract_eps_anchor(state_p0.tensor, p0, ref_clean)
-
                 curr_state = state_p0
-                curr_ref = ref_clean
                 curr_decision = decision
-                curr_tensor = ref_clean
+                curr_tensor = state_p0.tensor
                 curr_img = preview
+                attempted_instructions: list[str] = []
+                keep_best_judgments: list[dict[str, Any]] = []
+                rolled_back_rounds: list[int] = []
                 edit_sec_total = 0.0
+                vlm_judge_sec_total = 0.0
                 tail_nfe_total = 0
                 max_rounds = max(1, int(cfg.max_corrections))
+                kb_mode = str(cfg.keep_best_mode or "none")
 
                 for round_idx in range(max_rounds):
+                    prev_round_tensor = curr_tensor
+                    prev_round_img = curr_img
                     t_e0 = time.perf_counter()
                     edit_cond = self._build_edit_condition(prompt, curr_decision)
                     tail_cond = self._resolve_tail_condition(prompt, orig_cond, curr_decision)
+                    attempted_instructions.append(curr_decision.instruction)
                     tr = self.transition.apply(
                         self.generator,
                         curr_state,
                         edit_cond,
                         orig_cond,
                         null_cond,
-                        tail_cond=tail_cond,
-                        cached_native_clean=curr_ref,
                         generator=torch.Generator(device="cpu").manual_seed(int(seed) * 97 + round_idx),
-                        native_guidance_scale=cfg.guidance_scale,
-                        native_cfg_interval=cfg.cfg_interval,
                     )
                     transitions.append(tr)
                     with track_adapter_nfe(self.generator) as tail_hook:
@@ -571,23 +370,81 @@ class ReflectiveT2IPipeline:
                     curr_img = self.generator.decode_preview(curr_tensor)
                     edit_sec_total += time.perf_counter() - t_e0
 
+                    if kb_mode == "r1_and_r2" and round_idx == 0:
+                        t_nat_kb = time.perf_counter()
+                        with track_adapter_nfe(self.generator) as nat_tail_hook:
+                            nat_tensor = self.generator.continue_native(
+                                next_native_state,
+                                orig_cond,
+                                null_cond,
+                                cfg.guidance_scale,
+                                cfg_interval=cfg.cfg_interval,
+                            )
+                        tail_nfe_total += nat_tail_hook["total"]
+                        nat_img = self.generator.decode_preview(nat_tensor)
+                        edit_sec_total += time.perf_counter() - t_nat_kb
+                        t_j0 = time.perf_counter()
+                        judge = self.policy.choose_better(
+                            self.observer,
+                            nat_img,
+                            curr_img,
+                            prompt,
+                            round_idx=1,
+                            max_new_tokens=cfg.keep_best_max_tokens,
+                        )
+                        vlm_judge_sec_total += time.perf_counter() - t_j0
+                        keep_best_judgments.append(judge.__dict__)
+                        if judge.rolled_back:
+                            curr_tensor = nat_tensor
+                            curr_img = nat_img
+                            rolled_back_rounds.append(1)
+                    elif kb_mode in ("r2_only", "r1_and_r2") and round_idx >= 1:
+                        t_j0 = time.perf_counter()
+                        judge = self.policy.choose_better(
+                            self.observer,
+                            prev_round_img,
+                            curr_img,
+                            prompt,
+                            round_idx=round_idx + 1,
+                            max_new_tokens=cfg.keep_best_max_tokens,
+                        )
+                        vlm_judge_sec_total += time.perf_counter() - t_j0
+                        keep_best_judgments.append(judge.__dict__)
+                        if judge.rolled_back:
+                            curr_tensor = prev_round_tensor
+                            curr_img = prev_round_img
+                            rolled_back_rounds.append(round_idx + 1)
+
                     if round_idx + 1 >= max_rounds:
                         break
 
                     previews.append(curr_img)
                     t_vn = time.perf_counter()
-                    next_dec = self.policy.reflect(self.observer, curr_img, prompt)
+                    next_dec = self.policy.reflect(
+                        self.observer,
+                        curr_img,
+                        prompt,
+                        previous_attempts=attempted_instructions if cfg.stateful_r2 else (),
+                    )
                     vlm_sec_total += time.perf_counter() - t_vn
                     decisions.append(next_dec)
                     if next_dec.outcome != "edit" or not next_dec.instruction:
                         break
 
+                    # Re-project clean Round-(r) image to p0 using exact unit-variance fresh Gaussian noise
+                    # so Round-(r+1) starts cleanly on the native marginal without ghosting Round-0 artifacts.
+                    r_gen = torch.Generator(device="cpu").manual_seed(int(seed) + 10007 * (round_idx + 1))
+                    eps_fresh = self.generator.geometry.sample_noise(
+                        tuple(curr_tensor.shape),
+                        device=curr_tensor.device,
+                        dtype=torch.float32,
+                        generator=r_gen,
+                    )
                     curr_state = LatentState(
-                        tensor=self.generator.geometry.interpolate(curr_tensor, eps_anchor, p0),
+                        tensor=self.generator.geometry.interpolate(curr_tensor, eps_fresh, p0),
                         progress=p0,
                         valid_mask=state_p0.valid_mask,
                     )
-                    curr_ref = curr_tensor
                     curr_decision = next_dec
 
                 return PipelineResult(
@@ -600,20 +457,23 @@ class ReflectiveT2IPipeline:
                     telemetry={
                         "wall_seconds": round(time.perf_counter() - t_start, 4),
                         "triggered": True,
-                        "escalated": len(transitions) > 1,
                         "num_corrections": len(transitions),
+                        "stateful_r2": bool(cfg.stateful_r2),
+                        "keep_best_mode": kb_mode,
+                        "keep_best_judgments": keep_best_judgments,
+                        "rolled_back_rounds": rolled_back_rounds,
                         "nfe": _format_nfe_telemetry(
                             total_nfe_hook,
                             prefix_nfe=prefix_nfe,
                             preview_nfe=prev_hook["total"],
                             bridge_nfe=sum(t.telemetry["bridge_nfe"] for t in transitions),
-                            restart_draft_nfe=sum(t.telemetry["draft_nfe"] for t in transitions),
                             tail_nfe=tail_nfe_total,
                         ),
                         "stage_timings": {
                             "prefix_sec": round(prefix_sec, 4),
                             "preview_sec": round(preview_sec, 4),
                             "vlm_sec": round(vlm_sec_total, 4),
+                            "vlm_judge_sec": round(vlm_judge_sec_total, 4),
                             "edit_sec": round(edit_sec_total, 4),
                         },
                     },
@@ -651,10 +511,7 @@ class ReflectiveT2IPipeline:
                 edit_cond,
                 orig_cond,
                 null_cond,
-                cached_native_clean=cached_clean,
                 generator=torch.Generator(device="cpu").manual_seed(int(seed) * 97),
-                native_guidance_scale=cfg.guidance_scale,
-                native_cfg_interval=cfg.cfg_interval,
             )
             transitions.append(tr)
             with track_adapter_nfe(self.generator) as tail_hook:
@@ -675,13 +532,11 @@ class ReflectiveT2IPipeline:
                 telemetry={
                     "wall_seconds": round(time.perf_counter() - t_start, 4),
                     "triggered": True,
-                    "escalated": False,
                     "num_corrections": 1,
                     "nfe": _format_nfe_telemetry(
                         total_nfe_hook,
                         prefix_nfe=prefix_nfe,
                         bridge_nfe=tr.telemetry["bridge_nfe"],
-                        restart_draft_nfe=tr.telemetry["draft_nfe"],
                         tail_nfe=tail_hook["total"],
                     ),
                 },

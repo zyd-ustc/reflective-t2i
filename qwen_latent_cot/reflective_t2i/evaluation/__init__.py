@@ -5,6 +5,7 @@ from .benchmark import (
     compute_oob_frac,
     probe_read_progress,
     score_edit_pair_vlm,
+    step_indices_to_progress,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "compute_oob_frac",
     "probe_read_progress",
     "score_edit_pair_vlm",
+    "step_indices_to_progress",
 ]

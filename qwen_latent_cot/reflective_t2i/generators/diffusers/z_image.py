@@ -1,7 +1,6 @@
 """Z-Image Base (6B single-stream S3-DiT) GeneratorAdapter with strict ImageTokenMaskedLoRA.
 
-Reuses the battle-tested NPU-native ``zcorr.zimage_core`` implementation when available
-(e.g., ``/data/zyd_workspace/zimage-isochronic-correction/src``), and enforces strict
+Reuses the NPU-native ``zcorr.zimage_core`` implementation when available, and enforces strict
 single-stream token isolation so LoRA updates apply ONLY to image latent tokens while
 text caption tokens and ``context_refiner`` remain 100% frozen.
 """
@@ -25,14 +24,9 @@ from ...editors.latent_lora import LatentLoRAConfig, LatentLoRACorrector, TokenM
 from ..base import GeneratorAdapter
 
 
-DEFAULT_ZIMAGE_CORE_SRC = "/data/zyd_workspace/zimage-isochronic-correction/src"
-
-# Calibrated offline from 64 held-out training images encoded through the frozen Z-Image VAE (CV = 0.144).
-Z_IMAGE_NATIVE_LATENT_STD: tuple[float, ...] = (
-    0.5783, 0.9971, 0.5632, 0.4563,
-    0.4686, 0.4690, 0.8349, 0.6841,
-    0.5198, 0.7717, 0.5321, 0.6105,
-    0.7935, 0.7504, 0.6647, 0.7888,
+DEFAULT_ZIMAGE_CORE_SRC = os.environ.get(
+    "ZIMAGE_CORE_SRC",
+    "/data/zyd_workspace/zimage-isochronic-correction/src",
 )
 
 
@@ -80,7 +74,7 @@ class ZImageConfig:
     lora_alpha: float | None = 32.0
     use_rslora: bool = True
     layer_scope: str | Sequence[int] = "no_tail2"
-    adapt_noise_refiner: bool = True
+    adapt_noise_refiner: bool = False
     target_suffixes: tuple[str, ...] = (
         "to_q",
         "to_k",
@@ -89,7 +83,6 @@ class ZImageConfig:
         "feed_forward.w1",
         "feed_forward.w2",
         "feed_forward.w3",
-        "adaLN_modulation.0",
     )
 
 
@@ -163,7 +156,13 @@ class ZImageAdapter(GeneratorAdapter):
                 del init_sd
 
     @classmethod
-    def from_pretrained(cls, config: ZImageConfig, *, device: str | torch.device = "npu:0", attach_corrector: bool = True) -> "ZImageAdapter":
+    def from_pretrained(
+        cls,
+        config: ZImageConfig,
+        *,
+        device: str | torch.device = "npu:0",
+        attach_corrector: bool = True,
+    ) -> "ZImageAdapter":
         core = _import_zimage_core(config.zimage_core_src)
         dev = torch.device(device)
         dtype = torch.bfloat16 if config.dtype == "bfloat16" and dev.type != "cpu" else torch.float32
@@ -203,10 +202,11 @@ class ZImageAdapter(GeneratorAdapter):
         scale_factor = getattr(self.vae, "vae_scale_factor", 8)
         return self.config.height // scale_factor, self.config.width // scale_factor
 
-    def _image_seq_len(self, h: int, w: int) -> int:
+    def _image_seq_len(self, h: int, w: int, frames: int = 1) -> int:
         p = int(getattr(self.transformer, "all_patch_size", (2,))[0])
+        pf = int(getattr(self.transformer, "all_f_patch_size", (1,))[0])
         seq_mult = int(self._core["SEQ_MULTI_OF"])
-        raw = (h // p) * (w // p)
+        raw = (int(frames) // pf) * (h // p) * (w // p)
         pad = (-raw) % seq_mult
         return raw + pad
 
@@ -250,16 +250,25 @@ class ZImageAdapter(GeneratorAdapter):
 
     @torch.no_grad()
     def encode_prompt(self, text: str | None) -> ConditionBundle:
-        prompt_str = "" if text is None else str(text)
-        messages = [{"role": "user", "content": prompt_str}]
-        formatted = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=True,
-        )
+        bundle = self.encode_prompts_batch([text])
+        return ConditionBundle(raw_text=text, payload=bundle.payload, mode="z_image")
+
+    @torch.no_grad()
+    def encode_prompts_batch(self, texts: Sequence[str | None]) -> ConditionBundle:
+        items = list(texts)
+        if not items:
+            raise ValueError("encode_prompts_batch requires at least one prompt")
+        formatted_list = [
+            self.tokenizer.apply_chat_template(
+                [{"role": "user", "content": "" if t is None else str(t)}],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=True,
+            )
+            for t in items
+        ]
         encoded = self.tokenizer(
-            [formatted],
+            formatted_list,
             padding="max_length",
             max_length=int(self.config.max_sequence_length),
             truncation=True,
@@ -268,8 +277,10 @@ class ZImageAdapter(GeneratorAdapter):
         input_ids = encoded.input_ids.to(self._device)
         attn_mask = encoded.attention_mask.to(self._device).bool()
         out = self.text_encoder(input_ids=input_ids, attention_mask=attn_mask, output_hidden_states=True)
-        feat = out.hidden_states[-2][0][attn_mask[0]].to(dtype=self._model_dtype)
-        return ConditionBundle(raw_text=text, payload=[feat], mode="z_image")
+        h_penult = out.hidden_states[-2]
+        feats = [h_penult[i][attn_mask[i]].to(dtype=self._model_dtype) for i in range(len(items))]
+        raw = items[0] if len(items) == 1 else " | ".join("" if t is None else str(t) for t in items)
+        return ConditionBundle(raw_text=raw, payload=feats, mode="z_image")
 
     @torch.no_grad()
     def encode_clean(self, rgb_minus1_1: torch.Tensor) -> torch.Tensor:
@@ -295,11 +306,11 @@ class ZImageAdapter(GeneratorAdapter):
         t_clean = torch.as_tensor(p, device=self._device, dtype=torch.float32)
         if t_clean.ndim == 0:
             t_clean = t_clean.expand(bsz)
-        x_list = [z[i].to(device=self._device, dtype=self._model_dtype).unsqueeze(1) for i in range(bsz)]
         cap_list = cond.payload if len(cond.payload) == bsz else [cond.payload[0]] * bsz
         cap_list = [c.to(device=self._device, dtype=self._model_dtype) for c in cap_list]
 
-        self._active_image_token_len = self._image_seq_len(lh, lw)
+        x_list = [z[i].to(device=self._device, dtype=self._model_dtype).unsqueeze(1) for i in range(bsz)]
+        self._active_image_token_len = self._image_seq_len(lh, lw, frames=1)
         self._token_mask_ctx._mask = None
         try:
             pred_list = self.transformer(x_list, t_clean, cap_list)[0]
@@ -309,7 +320,7 @@ class ZImageAdapter(GeneratorAdapter):
             if self.corrector is not None:
                 self.corrector.set_active(False)
 
-        v_pred = torch.stack([item.squeeze(1) for item in pred_list], dim=0).float()
+        v_pred = torch.stack([item[:, 0] for item in pred_list], dim=0).float()
         return v_pred, t_clean
 
     def predict_v_clean(

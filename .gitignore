@@ -8,8 +8,10 @@ __pycache__/
 .venv/
 venv/
 outputs/
+output/
 artifacts/
 gallery/
+gallery.zip
 tmp/
 k64_gallery/
 *.safetensors

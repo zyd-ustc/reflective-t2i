@@ -103,49 +103,61 @@ def _decision_to_compact_json(row: dict[str, Any], fallback_prompt: str) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _inst_jaccard(a: str, b: str) -> float:
+    ta = set(re.findall(r"[a-z0-9]+", str(a or "").lower()))
+    tb = set(re.findall(r"[a-z0-9]+", str(b or "").lower()))
+    if not ta or not tb:
+        return 0.0
+    return round(len(ta & tb) / len(ta | tb), 4)
+
+
 def _build_pipeline_config(
     cfg: dict[str, Any],
     *,
     max_corrections: int,
     edit_cfg_scale: float | None = None,
+    edit_cfg_mode: str | None = None,
+    edit_cfg_early_frac: float | None = None,
+    trust_region_rho: float | None = None,
     rewind_progress: float | None = None,
+    lookahead_steps: int | None = None,
 ) -> PipelineConfig:
     gcfg, rcfg, ccfg = cfg["generator"], cfg["reflection"], cfg["corrector"]
-    rew_p = rewind_progress if rewind_progress is not None else rcfg.get("rewind_progress")
-    res_p = rcfg.get("restart_progress")
-    ecfg = float(edit_cfg_scale if edit_cfg_scale is not None else ccfg.get("edit_cfg_scale", 1.25))
+    rew_p = rewind_progress if rewind_progress is not None else rcfg.get("rewind_progress", 0.06)
+    ecfg = float(edit_cfg_scale if edit_cfg_scale is not None else ccfg.get("edit_cfg_scale", 1.45))
+    ecfg_mode = str(edit_cfg_mode if edit_cfg_mode is not None else ccfg.get("edit_cfg_mode", "base_anchor"))
+    ecfg_early = float(
+        edit_cfg_early_frac if edit_cfg_early_frac is not None else ccfg.get("edit_cfg_early_frac", 1.0)
+    )
+    rho = float(trust_region_rho if trust_region_rho is not None else ccfg.get("trust_region_rho", 1.3))
+    la_steps = int(lookahead_steps if lookahead_steps is not None else rcfg.get("lookahead_steps", 3))
     return PipelineConfig(
         read_progress=float(rcfg["read_progress"]),
         stop_progress=float(rcfg["stop_progress"]),
-        lookahead_steps=int(rcfg.get("lookahead_steps", 2)),
-        lookahead_use_heun=bool(rcfg.get("lookahead_use_heun", False)),
+        lookahead_steps=la_steps,
         reuse_preview_step=bool(rcfg.get("reuse_preview_step", True)),
         guidance_scale=float(gcfg.get("guidance_scale", 4.0)),
         cfg_interval=tuple(float(v) for v in gcfg.get("cfg_interval", (0.0, 0.80))),
         max_corrections=int(max_corrections),
-        escalation_rewind_progress=None,
         condition_mode=ccfg.get("condition_mode", "native_prompt_plus_feedback"),
         concise_imperative=True,
         use_rewrite_in_tail=bool(rcfg.get("use_rewrite_in_tail", True)),
+        stateful_r2=bool(rcfg.get("stateful_r2", True)),
+        keep_best_mode=str(rcfg.get("keep_best_mode", "r2_only")),  # type: ignore[arg-type]
+        keep_best_max_tokens=int(rcfg.get("keep_best_max_tokens", 48)),
         transition=TransitionConfig(
             read_progress=float(rcfg["read_progress"]),
+            rewind_progress=float(rew_p) if rew_p is not None else None,
             stop_progress=float(rcfg["stop_progress"]),
             edit_cfg_scale=ecfg,
-            edit_cfg_early_frac=float(ccfg.get("edit_cfg_early_frac", 1.0)),
-            trust_region_rho=float(ccfg.get("trust_region_rho", 0.65)),
-            max_rollout_steps=(
-                int(rcfg["max_rollout_steps"]) if rcfg.get("max_rollout_steps") is not None else None
-            ),
-            bridge_cps_eta=float(rcfg.get("bridge_cps_eta", 0.0)),
-            rewind_progress=float(rew_p) if rew_p is not None else None,
-            restart_progress=float(res_p) if res_p is not None else None,
-            native_guidance_scale=float(gcfg.get("guidance_scale", 4.0)),
-            native_cfg_interval=tuple(float(v) for v in gcfg.get("cfg_interval", (0.0, 0.80))),
+            edit_cfg_mode=ecfg_mode,  # type: ignore[arg-type]
+            edit_cfg_early_frac=ecfg_early,
+            trust_region_rho=rho,
         ),
         reflection=ReflectionPolicyConfig(
             confidence_threshold=float(rcfg.get("confidence_threshold", 0.75)),
             compact_schema=bool(rcfg.get("compact_schema", True)),
-            max_new_tokens=int(cfg.get("observer", {}).get("max_new_tokens", 144)),
+            max_new_tokens=int(cfg.get("observer", {}).get("max_new_tokens", 192)),
         ),
     )
 
@@ -322,7 +334,7 @@ def cmd_prefix(args):
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     gcfg, rcfg = cfg["generator"], cfg["reflection"]
     p0 = float(rcfg["read_progress"])
-    lookahead_steps = int(rcfg.get("lookahead_steps", 2))
+    lookahead_steps = int(args.lookahead_steps if args.lookahead_steps is not None else rcfg.get("lookahead_steps", 3))
     gscale = float(gcfg.get("guidance_scale", 4.0))
     cfg_int = tuple(float(v) for v in gcfg.get("cfg_interval", (0.0, 0.80)))
 
@@ -431,6 +443,7 @@ def cmd_reflect_r1(args):
             "triggered": trig,
             "outcome": dec.outcome,
             "action": dec.action,
+            "issue": str((dec.raw or {}).get("audit", {}).get("issue") or ""),
             "instruction": dec.instruction,
             "target_rewrite": dec.target_rewrite or case["prompt"],
             "confidence": dec.confidence,
@@ -471,6 +484,7 @@ def cmd_gen_r1(args):
         if args.rank == 0:
             tel = {
                 **dict(getattr(adapter.corrector, "telemetry", {})),
+                "adapter": str(cfg["generator"]["adapter"]),
                 "checkpoint": str(args.checkpoint),
                 "load_sec": round(time.perf_counter() - t0, 3),
                 "post_load_hbm_gb": _peak_mem_gb(device),
@@ -482,7 +496,11 @@ def cmd_gen_r1(args):
         cfg,
         max_corrections=1,
         edit_cfg_scale=args.edit_cfg_scale,
+        edit_cfg_mode=args.edit_cfg_mode,
+        edit_cfg_early_frac=args.edit_cfg_early_frac,
+        trust_region_rho=args.trust_region_rho,
         rewind_progress=args.rewind_progress,
+        lookahead_steps=args.lookahead_steps,
     )
 
     with torch.no_grad():
@@ -519,12 +537,21 @@ def cmd_gen_r1(args):
                     b_r1_rel = r1_base[cid]["B_R1_rel"]
                     b_r1_hf = r1_base[cid]["B_R1_hf"]
                 else:
-                    pipe_b = ReflectiveT2IPipeline(adapter, _ScriptedObserver([script_json]), pcfg_r1)
-                    res_b = pipe_b.run(prompt, seed=seed, arm="B_rewrite_resample")
+                    gcfg = cfg["generator"]
+                    gscale = float(gcfg.get("guidance_scale", 4.0))
+                    cfg_int = tuple(float(v) for v in gcfg.get("cfg_interval", (0.0, 0.80)))
+                    rw1 = str(rr.get("target_rewrite") or prompt)
+                    rw1_cond = adapter.encode_prompt(rw1)
+                    null_c = adapter.encode_prompt(None)
+                    z_r1 = adapter.sample_initial_noise(seed=seed + 1000)
+                    st_b1, _ = adapter.sample_until(
+                        z_r1, 1.0, rw1_cond, null_c, gscale, cfg_interval=cfg_int, return_clean_at_end=False
+                    )
+                    img_b1 = adapter.decode_preview(st_b1.tensor)
                     p_b1 = cdir / "B_R1.png"
-                    res_b.image.save(p_b1)
+                    img_b1.save(p_b1)
                     b_r1_rel = str(p_b1.relative_to(out_dir))
-                    b_r1_hf = _pil_hf(res_b.image)
+                    b_r1_hf = _pil_hf(img_b1)
 
                 rec = {
                     "case_id": cid,
@@ -550,7 +577,19 @@ def cmd_reflect_r2(args):
     base_dir = Path(args.reuse_baseline_dir).resolve() if args.reuse_baseline_dir else None
     ref2_base = _load_jsonl_shards(base_dir / "ref_r2_shards", "ref2_rank*.jsonl") if base_dir else {}
     cases = json.loads((out_dir / "cases.json").read_text(encoding="utf-8"))["cases"]
+    ref1_by_id = _load_jsonl_shards(out_dir / "ref_r1_shards", "ref1_rank*.jsonl")
     r1_by_id = _load_jsonl_shards(out_dir / "gen_r1_shards", "r1_rank*.jsonl")
+    stateful_r2 = (
+        bool(args.stateful_r2)
+        if args.stateful_r2 is not None
+        else bool(rcfg.get("stateful_r2", False))
+    )
+
+    def _resolve_file(rel_p: str) -> Path:
+        cand = out_dir / rel_p
+        if cand.exists() or base_dir is None:
+            return cand
+        return base_dir / rel_p
 
     sdir = out_dir / "ref_r2_shards"
     sdir.mkdir(parents=True, exist_ok=True)
@@ -579,12 +618,18 @@ def cmd_reflect_r2(args):
                 "B_r2": {"triggered": False},
             }
         else:
-            with Image.open(out_dir / r1["C_R1_rel"]) as im_c:
-                dec_c = policy.reflect(observer, im_c.convert("RGB"), case["prompt"])
+            prev_inst = str(ref1_by_id.get(cid, {}).get("instruction") or "")
+            with Image.open(_resolve_file(r1["C_R1_rel"])) as im_c:
+                dec_c = policy.reflect(
+                    observer,
+                    im_c.convert("RGB"),
+                    case["prompt"],
+                    previous_attempts=[prev_inst] if (stateful_r2 and prev_inst) else (),
+                )
             if cid in ref2_base:
                 b_r2_dict = ref2_base[cid]["B_r2"]
             else:
-                with Image.open(out_dir / r1["B_R1_rel"]) as im_b:
+                with Image.open(_resolve_file(r1["B_R1_rel"])) as im_b:
                     dec_b = policy.reflect(observer, im_b.convert("RGB"), case["prompt"])
                 b_r2_dict = {
                     "triggered": dec_b.outcome == "edit" and bool(dec_b.instruction),
@@ -594,16 +639,20 @@ def cmd_reflect_r2(args):
                     "target_rewrite": dec_b.target_rewrite or case["prompt"],
                     "confidence": dec_b.confidence,
                 }
+            c_trig2 = dec_c.outcome == "edit" and bool(dec_c.instruction)
             rec = {
                 "case_id": cid,
                 "checked": True,
+                "stateful_r2": stateful_r2,
                 "C_r2": {
-                    "triggered": dec_c.outcome == "edit" and bool(dec_c.instruction),
+                    "triggered": c_trig2,
                     "outcome": dec_c.outcome,
                     "action": dec_c.action,
+                    "issue": str((dec_c.raw or {}).get("audit", {}).get("issue") or ""),
                     "instruction": dec_c.instruction,
                     "target_rewrite": dec_c.target_rewrite or case["prompt"],
                     "confidence": dec_c.confidence,
+                    "r2_repeat_jaccard": _inst_jaccard(prev_inst, dec_c.instruction) if c_trig2 else 0.0,
                 },
                 "B_r2": b_r2_dict,
             }
@@ -653,7 +702,11 @@ def cmd_gen_r2(args):
         cfg,
         max_corrections=2,
         edit_cfg_scale=args.edit_cfg_scale,
+        edit_cfg_mode=args.edit_cfg_mode,
+        edit_cfg_early_frac=args.edit_cfg_early_frac,
+        trust_region_rho=args.trust_region_rho,
         rewind_progress=args.rewind_progress,
+        lookahead_steps=args.lookahead_steps,
     )
 
     with torch.no_grad():
@@ -691,7 +744,7 @@ def cmd_gen_r2(args):
                 assert adapter is not None and null_cond is not None
                 rw2 = str(rr2["B_r2"].get("target_rewrite") or case["prompt"])
                 rw2_cond = adapter.encode_prompt(rw2)
-                z_r2 = adapter.sample_initial_noise(seed=int(case["seed"]) + 1000)
+                z_r2 = adapter.sample_initial_noise(seed=int(case["seed"]) + 2000)
                 st_full, _ = adapter.sample_until(z_r2, 1.0, rw2_cond, null_cond, gscale, cfg_interval=cfg_int, return_clean_at_end=False)
                 img_b2 = adapter.decode_preview(st_full.tensor)
                 p_b2 = cdir / "B_R2.png"
@@ -716,6 +769,172 @@ def cmd_gen_r2(args):
                 print(f"[gen-r2 r{args.rank:02d}] ({pos}/{len(mine)}) {cid} c_r2={c_trig2} b_r2={b_trig2}", flush=True)
 
 
+def cmd_keep_best(args):
+    """Stage 5.5: Zero-train Pairwise Keep-Best adjudication (`r2_only` and `r1_and_r2`) across 64 NPUs."""
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    rcfg = cfg["reflection"]
+    out_dir = Path(args.out).resolve()
+    base_dir = Path(args.reuse_baseline_dir).resolve() if args.reuse_baseline_dir else None
+    cases = json.loads((out_dir / "cases.json").read_text(encoding="utf-8"))["cases"]
+    pref = _load_jsonl_shards(out_dir / "prefix_shards", "pref_rank*.jsonl")
+    r1 = _load_jsonl_shards(out_dir / "gen_r1_shards", "r1_rank*.jsonl")
+    r2 = _load_jsonl_shards(out_dir / "gen_r2_shards", "r2_rank*.jsonl")
+
+    sdir = out_dir / "keep_best_shards"
+    sdir.mkdir(parents=True, exist_ok=True)
+    shard_path = sdir / f"kb_rank{args.rank:02d}.jsonl"
+    done = (
+        {json.loads(l)["case_id"] for l in shard_path.read_text().splitlines() if l.strip()}
+        if shard_path.exists()
+        else set()
+    )
+    mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
+
+    device = _setup_device(args.device)
+    observer = LocalHFObserver(MODEL_8B, device=device, disable_thinking=True)
+    policy = ReflectionPolicy(
+        ReflectionPolicyConfig(
+            confidence_threshold=float(rcfg.get("confidence_threshold", 0.75)),
+            compact_schema=True,
+            max_new_tokens=int(cfg.get("observer", {}).get("max_new_tokens", 192)),
+        )
+    )
+    max_tok = int(rcfg.get("keep_best_max_tokens", 48))
+
+    def _resolve_file(rel_p: str) -> Path:
+        cand = out_dir / rel_p
+        if cand.exists() or base_dir is None:
+            return cand
+        return base_dir / rel_p
+
+    # Calibrate single-NPU pairwise judge latency once on rank 0
+    cal_path = out_dir / "vlm_judge_timing.json"
+    if args.rank == 0 and not cal_path.exists():
+        trig_cases = [c for c in cases if r1[c["case_id"]]["r1_triggered"]][:14]
+        for sc in trig_cases[:2]:
+            cid = sc["case_id"]
+            with Image.open(_resolve_file(pref[cid]["native_rel"])) as ima, Image.open(
+                _resolve_file(r1[cid]["C_R1_rel"])
+            ) as imb:
+                policy.choose_better(
+                    observer, ima.convert("RGB"), imb.convert("RGB"), sc["prompt"], max_new_tokens=max_tok
+                )
+        _sync(device)
+        times = []
+        for sc in trig_cases[2:14]:
+            cid = sc["case_id"]
+            with Image.open(_resolve_file(pref[cid]["native_rel"])) as ima, Image.open(
+                _resolve_file(r1[cid]["C_R1_rel"])
+            ) as imb:
+                ra, rb = ima.convert("RGB"), imb.convert("RGB")
+            _sync(device)
+            t0 = time.perf_counter()
+            policy.choose_better(observer, ra, rb, sc["prompt"], max_new_tokens=max_tok)
+            _sync(device)
+            times.append(time.perf_counter() - t0)
+        cal = {
+            "vlm": "Qwen3-VL-8B-Instruct (pairwise keep-best, disable_thinking=True)",
+            "max_new_tokens": max_tok,
+            "trials": len(times),
+            "t_vlm_judge_sec": round(float(np.mean(times)) if times else 0.5, 4),
+            "t_vlm_judge_std_sec": round(float(np.std(times)) if times else 0.0, 4),
+        }
+        cal_path.write_text(json.dumps(cal, indent=2) + "\n", encoding="utf-8")
+        print(f"[vlm-judge-cal] {cal}", flush=True)
+
+    for pos, case in enumerate(mine, 1):
+        cid = case["case_id"]
+        pr = pref[cid]
+        g1 = r1[cid]
+        g2 = r2[cid]
+
+        if not bool(g1["r1_triggered"]):
+            rec = {
+                "case_id": cid,
+                "r1_triggered": False,
+                "c_r2_triggered": False,
+                "r1_rolled_back": False,
+                "r2_only_rolled_back": False,
+                "r2_both_rolled_back": False,
+                "r1_judge_reason": "",
+                "r2_judge_reason": "",
+                "C_R1_kb_rel": g1["C_R1_rel"],
+                "C_R1_kb_hf": g1["C_R1_hf"],
+                "C_R2_kb_r2_rel": g2["C_R2_rel"],
+                "C_R2_kb_r2_hf": g2["C_R2_hf"],
+                "C_R2_kb_both_rel": g2["C_R2_rel"],
+                "C_R2_kb_both_hf": g2["C_R2_hf"],
+            }
+        else:
+            with Image.open(_resolve_file(pr["native_rel"])) as im_a, Image.open(
+                _resolve_file(g1["C_R1_rel"])
+            ) as im_c1:
+                rgb_a, rgb_c1 = im_a.convert("RGB"), im_c1.convert("RGB")
+            j1 = policy.choose_better(observer, rgb_a, rgb_c1, case["prompt"], round_idx=1, max_new_tokens=max_tok)
+            if j1.rolled_back:
+                c1_kb_rel, c1_kb_hf = pr["native_rel"], pr["native_hf"]
+            else:
+                c1_kb_rel, c1_kb_hf = g1["C_R1_rel"], g1["C_R1_hf"]
+
+            if not bool(g2["c_r2_triggered"]):
+                r2_only_rb = False
+                r2_both_rb = False
+                r2_reason = ""
+                c2_kb_r2_rel, c2_kb_r2_hf = g1["C_R1_rel"], g1["C_R1_hf"]
+                c2_kb_both_rel, c2_kb_both_hf = c1_kb_rel, c1_kb_hf
+            else:
+                with Image.open(_resolve_file(g2["C_R2_rel"])) as im_c2:
+                    rgb_c2 = im_c2.convert("RGB")
+                j2 = policy.choose_better(
+                    observer, rgb_c1, rgb_c2, case["prompt"], round_idx=2, max_new_tokens=max_tok
+                )
+                r2_only_rb = bool(j2.rolled_back)
+                r2_reason = j2.reason
+                if r2_only_rb:
+                    c2_kb_r2_rel, c2_kb_r2_hf = g1["C_R1_rel"], g1["C_R1_hf"]
+                else:
+                    c2_kb_r2_rel, c2_kb_r2_hf = g2["C_R2_rel"], g2["C_R2_hf"]
+
+                if not j1.rolled_back:
+                    r2_both_rb = r2_only_rb
+                    c2_kb_both_rel, c2_kb_both_hf = c2_kb_r2_rel, c2_kb_r2_hf
+                else:
+                    j2_nat = policy.choose_better(
+                        observer, rgb_a, rgb_c2, case["prompt"], round_idx=2, max_new_tokens=max_tok
+                    )
+                    r2_both_rb = bool(j2_nat.rolled_back)
+                    if r2_both_rb:
+                        c2_kb_both_rel, c2_kb_both_hf = pr["native_rel"], pr["native_hf"]
+                    else:
+                        c2_kb_both_rel, c2_kb_both_hf = g2["C_R2_rel"], g2["C_R2_hf"]
+
+            rec = {
+                "case_id": cid,
+                "r1_triggered": True,
+                "c_r2_triggered": bool(g2["c_r2_triggered"]),
+                "r1_rolled_back": bool(j1.rolled_back),
+                "r2_only_rolled_back": r2_only_rb,
+                "r2_both_rolled_back": r2_both_rb,
+                "r1_judge_reason": j1.reason,
+                "r2_judge_reason": r2_reason,
+                "C_R1_kb_rel": c1_kb_rel,
+                "C_R1_kb_hf": c1_kb_hf,
+                "C_R2_kb_r2_rel": c2_kb_r2_rel,
+                "C_R2_kb_r2_hf": c2_kb_r2_hf,
+                "C_R2_kb_both_rel": c2_kb_both_rel,
+                "C_R2_kb_both_hf": c2_kb_both_hf,
+            }
+
+        with shard_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if pos == 1 or pos % 10 == 0 or pos == len(mine):
+            print(
+                f"[keep-best r{args.rank:02d}] ({pos}/{len(mine)}) {cid} "
+                f"r1_rb={rec['r1_rolled_back']} r2_rb={rec['r2_only_rolled_back']}",
+                flush=True,
+            )
+
+
 def cmd_calibrate_hw(args):
     """Synchronized single-NPU timing & Peak HBM calibration for `A_native` vs `C_reflective` (`LoRA`)."""
     import subprocess
@@ -723,7 +942,7 @@ def cmd_calibrate_hw(args):
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     gcfg, rcfg = cfg["generator"], cfg["reflection"]
     p0 = float(rcfg["read_progress"])
-    lookahead_steps = int(rcfg.get("lookahead_steps", 2))
+    lookahead_steps = int(args.lookahead_steps if args.lookahead_steps is not None else rcfg.get("lookahead_steps", 3))
     gscale = float(gcfg.get("guidance_scale", 4.0))
     cfg_int = tuple(float(v) for v in gcfg.get("cfg_interval", (0.0, 0.80)))
     out_dir = Path(args.out).resolve()
@@ -769,15 +988,27 @@ def cmd_calibrate_hw(args):
         cfg, device, attach_corrector=True, default_zimage_src=DEFAULT_ZIMAGE_CORE, config_root=ROOT
     )
     load_corrector_weights(ad, args.checkpoint, prefer_ema=True, strict=True)
-    pcfg = _build_pipeline_config(cfg, max_corrections=1, edit_cfg_scale=args.edit_cfg_scale, rewind_progress=args.rewind_progress)
+    pcfg = _build_pipeline_config(
+        cfg,
+        max_corrections=1,
+        edit_cfg_scale=args.edit_cfg_scale,
+        edit_cfg_mode=args.edit_cfg_mode,
+        edit_cfg_early_frac=args.edit_cfg_early_frac,
+        trust_region_rho=args.trust_region_rho,
+        rewind_progress=args.rewind_progress,
+        lookahead_steps=args.lookahead_steps,
+    )
 
+    prompt_sample = "a photo of two red apples to the left of a blue mug"
+    rewrite_sample = "Two red apples on the left and one blue mug on the right."
+    feedback_sample = "Add a second red apple to the left of the mug."
     null_c = ad.encode_prompt(None)
-    orig_c = ad.encode_prompt("a photo of two red apples to the left of a blue mug")
-    rw_c = ad.encode_prompt("Two red apples on the left and one blue mug on the right.")
+    orig_c = ad.encode_prompt(prompt_sample)
+    rw_c = ad.encode_prompt(rewrite_sample)
     edit_c = ad.encode_edit_condition(
-        feedback="Add a second red apple (on the left).",
-        original_prompt="a photo of two red apples to the left of a blue mug",
-        target_rewrite="Two red apples on the left and one blue mug on the right.",
+        feedback=feedback_sample,
+        original_prompt=prompt_sample,
+        target_rewrite=rewrite_sample,
         condition_mode=pcfg.condition_mode,
     )
     pipe_tr = ReflectiveT2IPipeline(ad, None, pcfg).transition
@@ -785,59 +1016,83 @@ def cmd_calibrate_hw(args):
     # Warmup
     z0 = ad.sample_initial_noise(seed=7)
     st_p0, _ = ad.sample_until(z0, p0, orig_c, null_c, gscale, cfg_interval=cfg_int, return_clean_at_end=False)
-    _, next_st, cp0 = ad.lookahead_preview_with_cache(st_p0, orig_c, null_c, gscale, steps=lookahead_steps, cfg_interval=cfg_int)
+    _, next_st, _ = ad.lookahead_preview_with_cache(st_p0, orig_c, null_c, gscale, steps=lookahead_steps, cfg_interval=cfg_int)
     _ = ad.decode_preview(ad.continue_native(next_st, orig_c, null_c, gscale, cfg_interval=cfg_int))
-    tr_w = pipe_tr.apply(
-        ad, st_p0, edit_c, orig_c, null_c, tail_cond=rw_c, cached_native_clean=cp0,
-        native_guidance_scale=gscale, native_cfg_interval=cfg_int,
-    )
+    tr_w = pipe_tr.apply(ad, st_p0, edit_c, orig_c, null_c)
     _ = ad.decode_preview(ad.continue_native(tr_w.state, rw_c, null_c, gscale, cfg_interval=cfg_int))
     _sync(device)
     rslora_hbm_gb = _peak_mem_gb(device)
 
     n_trials = int(args.trials)
+    t_enc_prompt, t_enc_edit = [], []
     t_nat, t_pref, t_prev, t_tail_reused, t_edit = [], [], [], [], []
     with torch.no_grad():
         for i in range(n_trials):
+            _sync(device); t0 = time.perf_counter()
+            orig_ci = ad.encode_prompt(prompt_sample)
+            _sync(device); t_enc_prompt.append(time.perf_counter() - t0)
+
+            _sync(device); t0 = time.perf_counter()
+            rw_ci = ad.encode_prompt(rewrite_sample)
+            edit_ci = ad.encode_edit_condition(
+                feedback=feedback_sample,
+                original_prompt=prompt_sample,
+                target_rewrite=rewrite_sample,
+                condition_mode=pcfg.condition_mode,
+            )
+            _sync(device); t_enc_edit.append(time.perf_counter() - t0)
+
             zi = ad.sample_initial_noise(seed=200 + i)
             _sync(device); t0 = time.perf_counter()
-            sf, _ = ad.sample_until(zi, 1.0, orig_c, null_c, gscale, cfg_interval=cfg_int, return_clean_at_end=False)
+            sf, _ = ad.sample_until(zi, 1.0, orig_ci, null_c, gscale, cfg_interval=cfg_int, return_clean_at_end=False)
             _ = ad.decode_preview(sf.tensor)
             _sync(device); t_nat.append(time.perf_counter() - t0)
 
             _sync(device); t0 = time.perf_counter()
-            sp, _ = ad.sample_until(zi, p0, orig_c, null_c, gscale, cfg_interval=cfg_int, return_clean_at_end=False)
+            sp, _ = ad.sample_until(zi, p0, orig_ci, null_c, gscale, cfg_interval=cfg_int, return_clean_at_end=False)
             _sync(device); t_pref.append(time.perf_counter() - t0)
 
             _sync(device); t0 = time.perf_counter()
-            _, nxt, c_p0 = ad.lookahead_preview_with_cache(sp, orig_c, null_c, gscale, steps=lookahead_steps, cfg_interval=cfg_int)
+            _, nxt, _ = ad.lookahead_preview_with_cache(sp, orig_ci, null_c, gscale, steps=lookahead_steps, cfg_interval=cfg_int)
             _sync(device); t_prev.append(time.perf_counter() - t0)
 
             _sync(device); t0 = time.perf_counter()
-            nt = ad.continue_native(nxt, orig_c, null_c, gscale, cfg_interval=cfg_int)
+            nt = ad.continue_native(nxt, orig_ci, null_c, gscale, cfg_interval=cfg_int)
             _ = ad.decode_preview(nt)
             _sync(device); t_tail_reused.append(time.perf_counter() - t0)
 
             _sync(device); t0 = time.perf_counter()
             tr_i = pipe_tr.apply(
-                ad, sp, edit_c, orig_c, null_c, tail_cond=rw_c, cached_native_clean=c_p0,
+                ad, sp, edit_ci, orig_ci, null_c,
                 generator=torch.Generator(device="cpu").manual_seed(i),
-                native_guidance_scale=gscale, native_cfg_interval=cfg_int,
             )
-            _ = ad.decode_preview(ad.continue_native(tr_i.state, rw_c, null_c, gscale, cfg_interval=cfg_int))
+            _ = ad.decode_preview(ad.continue_native(tr_i.state, rw_ci, null_c, gscale, cfg_interval=cfg_int))
             _sync(device); t_edit.append(time.perf_counter() - t0)
 
+    mean_enc_prompt = float(np.mean(t_enc_prompt))
+    mean_enc_edit = float(np.mean(t_enc_edit))
+    mean_nat = float(np.mean(t_nat))
+    mean_edit = float(np.mean(t_edit))
     cal = {
         "trials": n_trials,
+        "lookahead_steps": lookahead_steps,
+        "edit_cfg_scale": float(pcfg.transition.edit_cfg_scale),
+        "edit_cfg_mode": str(pcfg.transition.edit_cfg_mode),
+        "edit_cfg_early_frac": float(pcfg.transition.edit_cfg_early_frac),
         "native_peak_hbm_gb": native_hbm_gb,
         "rslora_peak_hbm_gb": rslora_hbm_gb,
         "rslora_hbm_overhead_gb": round(rslora_hbm_gb - native_hbm_gb, 3),
-        "t_native_sec": round(float(np.mean(t_nat)), 4),
+        "observer_hbm_note": "Frozen Qwen3-VL-8B-Instruct observer requires ~16.5 GB HBM (shared with B_rewrite_resample / B_posthoc; not included in generator-only HBM).",
+        "t_encode_prompt_sec": round(mean_enc_prompt, 4),
+        "t_encode_edit_sec": round(mean_enc_edit, 4),
+        "t_native_sec": round(mean_nat, 4),
+        "t_native_e2e_sec": round(mean_nat + mean_enc_prompt, 4),
         "t_prefix_sec": round(float(np.mean(t_pref)), 4),
-        "t_preview_2step_sec": round(float(np.mean(t_prev)), 4),
+        "t_preview_sec": round(float(np.mean(t_prev)), 4),
         "t_tail_reused_sec": round(float(np.mean(t_tail_reused)), 4),
         "t_untriggered_diff_sec": round(float(np.mean(t_pref) + np.mean(t_prev) + np.mean(t_tail_reused)), 4),
-        "t_reflective_edit_sec": round(float(np.mean(t_edit)), 4),
+        "t_reflective_edit_sec": round(mean_edit, 4),
+        "t_reflective_edit_e2e_sec": round(mean_edit + mean_enc_edit, 4),
     }
     (out_dir / "hw_calibration.json").write_text(json.dumps(cal, indent=2) + "\n", encoding="utf-8")
     print(f"[hw-cal] {json.dumps(cal, indent=2)}", flush=True)
@@ -852,6 +1107,8 @@ def cmd_score_and_audit(args):
     pref = _load_jsonl_shards(out_dir / "prefix_shards", "pref_rank*.jsonl")
     r1 = _load_jsonl_shards(out_dir / "gen_r1_shards", "r1_rank*.jsonl")
     r2 = _load_jsonl_shards(out_dir / "gen_r2_shards", "r2_rank*.jsonl")
+    ref2 = _load_jsonl_shards(out_dir / "ref_r2_shards", "ref2_rank*.jsonl")
+    kb = _load_jsonl_shards(out_dir / "keep_best_shards", "kb_rank*.jsonl") if (out_dir / "keep_best_shards").exists() else {}
 
     sdir = out_dir / "score_shards"
     sdir.mkdir(parents=True, exist_ok=True)
@@ -898,6 +1155,30 @@ def cmd_score_and_audit(args):
             sc_b1 = _sc(g1["B_R1_rel"])
             sc_b2 = _sc(g2["B_R2_rel"])
 
+        r2_meta = ref2.get(cid, {}).get("C_r2", {}) if cid in ref2 else {}
+        kbr = kb.get(cid)
+        hf_dict = {
+            "A_native": pr["native_hf"],
+            "B_R1": g1["B_R1_hf"],
+            "B_R2": g2["B_R2_hf"],
+            "C_R1": g1["C_R1_hf"],
+            "C_R2": g2["C_R2_hf"],
+        }
+        scores_dict = {
+            "A_native": sc_a,
+            "B_R1": sc_b1,
+            "B_R2": sc_b2,
+            "C_R1": _sc(g1["C_R1_rel"]),
+            "C_R2": _sc(g2["C_R2_rel"]),
+        }
+        if kbr is not None:
+            hf_dict["C_R1_kb"] = kbr["C_R1_kb_hf"]
+            hf_dict["C_R2_kb_r2"] = kbr["C_R2_kb_r2_hf"]
+            hf_dict["C_R2_kb_both"] = kbr["C_R2_kb_both_hf"]
+            scores_dict["C_R1_kb"] = _sc(kbr["C_R1_kb_rel"])
+            scores_dict["C_R2_kb_r2"] = _sc(kbr["C_R2_kb_r2_rel"])
+            scores_dict["C_R2_kb_both"] = _sc(kbr["C_R2_kb_both_rel"])
+
         rec: dict[str, Any] = {
             "case_id": cid,
             "benchmark": case["benchmark"],
@@ -906,20 +1187,12 @@ def cmd_score_and_audit(args):
             "r1_action": g1["r1_action"],
             "c_r2_triggered": bool(g2["c_r2_triggered"]),
             "b_r2_triggered": bool(g2["b_r2_triggered"]),
-            "hf": {
-                "A_native": pr["native_hf"],
-                "B_R1": g1["B_R1_hf"],
-                "B_R2": g2["B_R2_hf"],
-                "C_R1": g1["C_R1_hf"],
-                "C_R2": g2["C_R2_hf"],
-            },
-            "scores": {
-                "A_native": sc_a,
-                "B_R1": sc_b1,
-                "B_R2": sc_b2,
-                "C_R1": _sc(g1["C_R1_rel"]),
-                "C_R2": _sc(g2["C_R2_rel"]),
-            },
+            "r2_repeat_jaccard": float(r2_meta.get("r2_repeat_jaccard", 0.0)),
+            "r1_rolled_back": bool(kbr["r1_rolled_back"]) if kbr is not None else False,
+            "r2_only_rolled_back": bool(kbr["r2_only_rolled_back"]) if kbr is not None else False,
+            "r2_both_rolled_back": bool(kbr["r2_both_rolled_back"]) if kbr is not None else False,
+            "hf": hf_dict,
+            "scores": scores_dict,
         }
 
         if cid in audit_set:
@@ -933,12 +1206,17 @@ def cmd_score_and_audit(args):
                     aud_cache[rel_p] = _audit_visual_quality(observer, _resolve_file(rel_p))
                 return aud_cache[rel_p]
 
-            rec["visual_audit"] = {
+            va_dict = {
                 "A_native": _aud(pr["native_rel"]),
                 "B_R1": _aud(g1["B_R1_rel"]),
                 "C_R1": _aud(g1["C_R1_rel"]),
                 "C_R2": _aud(g2["C_R2_rel"]),
             }
+            if kbr is not None:
+                va_dict["C_R1_kb"] = _aud(kbr["C_R1_kb_rel"])
+                va_dict["C_R2_kb_r2"] = _aud(kbr["C_R2_kb_r2_rel"])
+                va_dict["C_R2_kb_both"] = _aud(kbr["C_R2_kb_both_rel"])
+            rec["visual_audit"] = va_dict
 
         with shard_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -970,18 +1248,29 @@ def cmd_merge(args):
     tel = json.loads((out_dir / "corrector_telemetry.json").read_text(encoding="utf-8"))
     rows = list(_load_jsonl_shards(out_dir / "score_shards", "score_rank*.jsonl").values())
     t_vlm = float(vlm_cal["t_vlm_compact_sec"])
+    judge_cal_path = out_dir / "vlm_judge_timing.json"
+    vlm_judge_cal = json.loads(judge_cal_path.read_text(encoding="utf-8")) if judge_cal_path.exists() else None
+    t_vlm_judge = float(vlm_judge_cal["t_vlm_judge_sec"]) if vlm_judge_cal else 0.0
+    has_kb = bool(rows and "C_R1_kb" in rows[0]["scores"])
 
     summary: dict[str, Any] = {
         "corrector_telemetry": tel,
         "vlm_timing": vlm_cal,
+        "vlm_judge_timing": vlm_judge_cal,
         "hardware": hw,
         "benchmarks": {},
         "visual_audit": {},
         "pareto": {},
+        "phase1_diagnostics": {},
     }
 
+    adapter_tag = str(tel.get("adapter") or out_dir.name)
+    model_title = {
+        "z_image_s3dit": "Z-Image Base 6B",
+        "diffusers_sd35": "SD3.5-Large 8B",
+    }.get(adapter_tag, adapter_tag)
     md = [
-        "# Reflective T2I — Z-Image Base 6B Unified `LoRA` 1-Epoch Evaluation Report",
+        f"# Reflective T2I — {model_title} Unified `LoRA` 1-Epoch Evaluation Report",
         "",
         f"- **Corrector**: `{tel.get('mode')}` (`rank={tel.get('rank')}`, `alpha={tel.get('alpha')}`, `layer_scope={tel.get('layer_scope')}`, `{tel.get('num_wrapped_linears')}` linears, `{tel.get('trainable_params', 0)/1e6:.2f}M` params)",
         f"- **Single-NPU Peak HBM**: `A_native = {hw['native_peak_hbm_gb']:.2f} GB` vs **`C_reflective (LoRA) = {hw['rslora_peak_hbm_gb']:.2f} GB`** (`+{hw['rslora_hbm_overhead_gb']:.2f} GB` overhead, single-backbone zero-copy)",
@@ -992,7 +1281,11 @@ def cmd_merge(args):
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
 
-    arms = ("A_native", "B_R1", "B_R2", "C_R1", "C_R2")
+    arms = (
+        ("A_native", "B_R1", "B_R2", "C_R1", "C_R2", "C_R1_kb", "C_R2_kb_r2", "C_R2_kb_both")
+        if has_kb
+        else ("A_native", "B_R1", "B_R2", "C_R1", "C_R2")
+    )
     for b in BENCHMARKS:
         sub = [r for r in rows if r["benchmark"] == b]
         scores_map: dict[str, float] = {}
@@ -1012,6 +1305,12 @@ def cmd_merge(args):
 
         ci_c1 = _boot_ci([r["scores"]["A_native"]["correct"] for r in sub], [r["scores"]["C_R1"]["correct"] for r in sub])
         ci_c2 = _boot_ci([r["scores"]["A_native"]["correct"] for r in sub], [r["scores"]["C_R2"]["correct"] for r in sub])
+        kb_cis: dict[str, Any] = {}
+        if has_kb:
+            for ka in ("C_R1_kb", "C_R2_kb_r2", "C_R2_kb_both"):
+                kb_cis[f"{ka.lower()}_vs_native"] = _boot_ci(
+                    [r["scores"]["A_native"]["correct"] for r in sub], [r["scores"][ka]["correct"] for r in sub]
+                )
         cat_details: dict[str, dict[str, Any]] = {}
         for c in cats:
             c_rows = [r for r in sub if r["category"] == c]
@@ -1048,6 +1347,7 @@ def cmd_merge(args):
             "categories": cat_map,
             "c_r1_vs_native": ci_c1,
             "c_r2_vs_native": ci_c2,
+            **kb_cis,
             **extra,
         }
         lbl = f"`{b}` (`{len(sub)}`, Macro)" if b == "geneval" else f"`{b}` (`{len(sub)}`)"
@@ -1066,6 +1366,7 @@ def cmd_merge(args):
         pareto_rows = [
             {"arm": "A_native", "round": 0, "score": scores_map["A_native"], "diff_sec": round(hw["t_native_sec"], 2), "vlm_sec": 0.0, "total_sec": round(hw["t_native_sec"], 2)}
         ]
+        t_prev = float(hw.get("t_preview_sec", hw.get("t_preview_2step_sec", 0.0)))
         for arm_key, rnd, is_ref in (("B_R1", 1, False), ("B_R2", 2, False), ("C_R1", 1, True), ("C_R2", 2, True)):
             d_list, v_list = [], []
             for r in sub:
@@ -1074,14 +1375,14 @@ def cmd_merge(args):
                     v_list.append(1)
                 else:
                     if is_ref:
-                        d = hw["t_prefix_sec"] + hw["t_preview_2step_sec"] + hw["t_reflective_edit_sec"]
+                        d = hw["t_prefix_sec"] + t_prev + hw["t_reflective_edit_sec"]
                         vc = 1
                         if rnd >= 2:
                             vc += 1
                             if r["c_r2_triggered"]:
                                 d += hw["t_reflective_edit_sec"]
                     else:
-                        d = hw["t_prefix_sec"] + hw["t_preview_2step_sec"] + hw["t_native_sec"]
+                        d = hw["t_prefix_sec"] + t_prev + hw["t_native_sec"]
                         vc = 1
                         if rnd >= 2:
                             vc += 1
@@ -1094,6 +1395,36 @@ def cmd_merge(args):
             pareto_rows.append(
                 {"arm": arm_key, "round": rnd, "score": scores_map[arm_key], "diff_sec": d_m, "vlm_sec": v_m, "total_sec": round(d_m + v_m, 2)}
             )
+        if has_kb:
+            for kb_arm, rnd, judge_r1, judge_r2 in (
+                ("C_R1_kb", 1, True, False),
+                ("C_R2_kb_r2", 2, False, True),
+                ("C_R2_kb_both", 2, True, True),
+            ):
+                d_list, v_list = [], []
+                for r in sub:
+                    if not r["r1_triggered"]:
+                        d_list.append(hw["t_untriggered_diff_sec"])
+                        v_list.append(t_vlm)
+                    else:
+                        d = hw["t_prefix_sec"] + t_prev + hw["t_reflective_edit_sec"]
+                        v = t_vlm
+                        if judge_r1:
+                            d += hw["t_tail_reused_sec"]
+                            v += t_vlm_judge
+                        if rnd >= 2:
+                            v += t_vlm
+                            if r["c_r2_triggered"]:
+                                d += hw["t_reflective_edit_sec"]
+                                if judge_r2:
+                                    v += t_vlm_judge
+                        d_list.append(d)
+                        v_list.append(v)
+                d_m = round(float(np.mean(d_list)), 2)
+                v_m = round(float(np.mean(v_list)), 2)
+                pareto_rows.append(
+                    {"arm": kb_arm, "round": rnd, "score": scores_map[kb_arm], "diff_sec": d_m, "vlm_sec": v_m, "total_sec": round(d_m + v_m, 2)}
+                )
         summary["pareto"][b] = pareto_rows
     md.append("")
 
@@ -1102,7 +1433,12 @@ def cmd_merge(args):
         md.append(f"## 2. Blind Visual Quality & Artifact Forensic Audit (`n={len(aud_rows)}` Triggered Prompts)")
         md.append("| Arm | Quality `Q` (1–10) ↑ | **Blur / Haze % ↓** | **Ghosting % ↓** | **Harsh Paste / Stripe % ↓** | HF Ratio |")
         md.append("|---|---:|---:|---:|---:|---:|")
-        for a in ("A_native", "B_R1", "C_R1", "C_R2"):
+        aud_arms = (
+            ("A_native", "B_R1", "C_R1", "C_R2", "C_R1_kb", "C_R2_kb_r2", "C_R2_kb_both")
+            if has_kb
+            else ("A_native", "B_R1", "C_R1", "C_R2")
+        )
+        for a in aud_arms:
             items = [r["visual_audit"][a] for r in aud_rows]
             hf_r = round(float(np.mean([r["hf"][a] / max(r["hf"]["A_native"], 1e-5) for r in aud_rows])), 3)
             q_m = round(float(np.mean([x["quality"] for x in items])), 2)
@@ -1129,6 +1465,88 @@ def cmd_merge(args):
                 f"| `{b}` | `{p['arm']}` | {p['round']} | **{p['score']:.2f}%** | {p['diff_sec']:.2f} | {p['vlm_sec']:.2f} | **{p['total_sec']:.2f}** |"
             )
 
+    # Phase 1 Closed-Loop Diagnostics (R2 repeat rate, Keep-Best rollbacks & damage reduction)
+    r1_trig_rows = [r for r in rows if r["r1_triggered"]]
+    r2_trig_rows = [r for r in rows if r["c_r2_triggered"]]
+    r2_rep = [r for r in r2_trig_rows if float(r.get("r2_repeat_jaccard", 0.0)) > 0.6]
+    a_all = np.asarray([r["scores"]["A_native"]["correct"] for r in rows], dtype=np.int64)
+    c1_all = np.asarray([r["scores"]["C_R1"]["correct"] for r in rows], dtype=np.int64)
+    c2_all = np.asarray([r["scores"]["C_R2"]["correct"] for r in rows], dtype=np.int64)
+    diag: dict[str, Any] = {
+        "total_prompts": len(rows),
+        "r1_triggered": len(r1_trig_rows),
+        "c_r2_triggered": len(r2_trig_rows),
+        "r2_repeat_gt06_count": len(r2_rep),
+        "r2_repeat_gt06_pct": round(100.0 * len(r2_rep) / max(1, len(r2_trig_rows)), 2),
+        "c1_raw_fix": int((c1_all > a_all).sum()),
+        "c1_raw_dmg": int((c1_all < a_all).sum()),
+        "c2_raw_fix": int((c2_all > a_all).sum()),
+        "c2_raw_dmg": int((c2_all < a_all).sum()),
+        "c2_vs_c1_raw_dmg": int((c2_all < c1_all).sum()),
+        "macro_3bench_mean": {
+            a: round(float(np.mean([summary["benchmarks"][b]["scores"][a] for b in BENCHMARKS])), 2)
+            for a in arms
+        },
+    }
+    if has_kb:
+        c1k = np.asarray([r["scores"]["C_R1_kb"]["correct"] for r in rows], dtype=np.int64)
+        c2r = np.asarray([r["scores"]["C_R2_kb_r2"]["correct"] for r in rows], dtype=np.int64)
+        c2b = np.asarray([r["scores"]["C_R2_kb_both"]["correct"] for r in rows], dtype=np.int64)
+        r1_rb = sum(1 for r in r1_trig_rows if r.get("r1_rolled_back"))
+        r2_rb = sum(1 for r in r2_trig_rows if r.get("r2_only_rolled_back"))
+        diag.update(
+            {
+                "t_vlm_judge_sec": t_vlm_judge,
+                "r1_rollback_count": r1_rb,
+                "r1_rollback_pct": round(100.0 * r1_rb / max(1, len(r1_trig_rows)), 2),
+                "r2_only_rollback_count": r2_rb,
+                "r2_only_rollback_pct": round(100.0 * r2_rb / max(1, len(r2_trig_rows)), 2),
+                "c1_kb_fix": int((c1k > a_all).sum()),
+                "c1_kb_dmg": int((c1k < a_all).sum()),
+                "c2_kb_r2_fix": int((c2r > a_all).sum()),
+                "c2_kb_r2_dmg": int((c2r < a_all).sum()),
+                "c2_vs_c1_kb_r2_dmg": int((c2r < c1_all).sum()),
+                "c2_kb_both_fix": int((c2b > a_all).sum()),
+                "c2_kb_both_dmg": int((c2b < a_all).sum()),
+            }
+        )
+    summary["phase1_diagnostics"] = diag
+
+    md.append("")
+    md.append("## 4. Phase 1 Closed-Loop Diagnostics (Stateful R2 & Pairwise Keep-Best)")
+    md.append(
+        f"- **R1 Triggered**: `{diag['r1_triggered']}/{diag['total_prompts']}` | "
+        f"**C_R2 Triggered**: `{diag['c_r2_triggered']}` | "
+        f"**R2 Repeat Rate (`Jaccard > 0.6`)**: **`{diag['r2_repeat_gt06_count']}/{diag['c_r2_triggered']} ({diag['r2_repeat_gt06_pct']:.2f}%)`**"
+    )
+    md.append(
+        f"- **Raw Fix/Dmg (1,633)**: `C_R1 = +{diag['c1_raw_fix']}/-{diag['c1_raw_dmg']}`, "
+        f"`C_R2 = +{diag['c2_raw_fix']}/-{diag['c2_raw_dmg']}` (R2 damaged `C1`: `{diag['c2_vs_c1_raw_dmg']}`)"
+    )
+    if has_kb:
+        md.append(
+            f"- **Pairwise Keep-Best (`t_judge={t_vlm_judge:.2f}s`)**: "
+            f"`R1 rollback = {diag['r1_rollback_count']} ({diag['r1_rollback_pct']:.1f}%)`, "
+            f"`R2-only rollback = {diag['r2_only_rollback_count']} ({diag['r2_only_rollback_pct']:.1f}%)`"
+        )
+        md.append(
+            f"- **Keep-Best Fix/Dmg (1,633)**: "
+            f"`C_R1_kb = +{diag['c1_kb_fix']}/-{diag['c1_kb_dmg']}`, "
+            f"`C_R2_kb_r2 = +{diag['c2_kb_r2_fix']}/-{diag['c2_kb_r2_dmg']}` (R2 damaged `C1`: `{diag['c2_vs_c1_kb_r2_dmg']}`), "
+            f"`C_R2_kb_both = +{diag['c2_kb_both_fix']}/-{diag['c2_kb_both_dmg']}`"
+        )
+        md.append(
+            "| Arm | `geneval` | `geneval_pp` | `geneval2` | **3-Bench Mean** |"
+        )
+        md.append("|---|---:|---:|---:|---:|")
+        for a in ("A_native", "B_R1", "B_R2", "C_R1", "C_R2", "C_R1_kb", "C_R2_kb_r2", "C_R2_kb_both"):
+            md.append(
+                f"| `{a}` | {summary['benchmarks']['geneval']['scores'][a]:.2f}% | "
+                f"{summary['benchmarks']['geneval_pp']['scores'][a]:.2f}% | "
+                f"{summary['benchmarks']['geneval2']['scores'][a]:.2f}% | "
+                f"**{diag['macro_3bench_mean'][a]:.2f}%** |"
+            )
+
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (out_dir / "summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print("\n".join(md), flush=True)
@@ -1145,6 +1563,7 @@ def main():
     s1 = sub.add_parser("prefix")
     s1.add_argument("--config", required=True)
     s1.add_argument("--out", required=True)
+    s1.add_argument("--lookahead-steps", type=int, default=None)
     s1.add_argument("--rank", type=int, required=True)
     s1.add_argument("--world", type=int, required=True)
     s1.add_argument("--device", required=True)
@@ -1162,7 +1581,11 @@ def main():
     s3.add_argument("--out", required=True)
     s3.add_argument("--reuse-baseline-dir", default="")
     s3.add_argument("--edit-cfg-scale", type=float, default=None)
+    s3.add_argument("--edit-cfg-mode", choices=["base_anchor", "null_cond", "none"], default=None)
+    s3.add_argument("--edit-cfg-early-frac", type=float, default=None)
+    s3.add_argument("--trust-region-rho", type=float, default=None)
     s3.add_argument("--rewind-progress", type=float, default=None)
+    s3.add_argument("--lookahead-steps", type=int, default=None)
     s3.add_argument("--rank", type=int, required=True)
     s3.add_argument("--world", type=int, required=True)
     s3.add_argument("--device", required=True)
@@ -1171,6 +1594,7 @@ def main():
     s4.add_argument("--config", required=True)
     s4.add_argument("--out", required=True)
     s4.add_argument("--reuse-baseline-dir", default="")
+    s4.add_argument("--stateful-r2", action=argparse.BooleanOptionalAction, default=None)
     s4.add_argument("--rank", type=int, required=True)
     s4.add_argument("--world", type=int, required=True)
     s4.add_argument("--device", required=True)
@@ -1181,16 +1605,32 @@ def main():
     s5.add_argument("--out", required=True)
     s5.add_argument("--reuse-baseline-dir", default="")
     s5.add_argument("--edit-cfg-scale", type=float, default=None)
+    s5.add_argument("--edit-cfg-mode", choices=["base_anchor", "null_cond", "none"], default=None)
+    s5.add_argument("--edit-cfg-early-frac", type=float, default=None)
+    s5.add_argument("--trust-region-rho", type=float, default=None)
     s5.add_argument("--rewind-progress", type=float, default=None)
+    s5.add_argument("--lookahead-steps", type=int, default=None)
     s5.add_argument("--rank", type=int, required=True)
     s5.add_argument("--world", type=int, required=True)
     s5.add_argument("--device", required=True)
+
+    skb = sub.add_parser("keep-best")
+    skb.add_argument("--config", required=True)
+    skb.add_argument("--out", required=True)
+    skb.add_argument("--reuse-baseline-dir", default="")
+    skb.add_argument("--rank", type=int, required=True)
+    skb.add_argument("--world", type=int, required=True)
+    skb.add_argument("--device", required=True)
 
     s6 = sub.add_parser("calibrate-hw")
     s6.add_argument("--config", required=True)
     s6.add_argument("--checkpoint", required=True)
     s6.add_argument("--edit-cfg-scale", type=float, default=None)
+    s6.add_argument("--edit-cfg-mode", choices=["base_anchor", "null_cond", "none"], default=None)
+    s6.add_argument("--edit-cfg-early-frac", type=float, default=None)
+    s6.add_argument("--trust-region-rho", type=float, default=None)
     s6.add_argument("--rewind-progress", type=float, default=None)
+    s6.add_argument("--lookahead-steps", type=int, default=None)
     s6.add_argument("--trials", type=int, default=8)
     s6.add_argument("--out", required=True)
     s6.add_argument("--device", default="npu:0")
@@ -1214,6 +1654,7 @@ def main():
         "gen-r1": cmd_gen_r1,
         "reflect-r2": cmd_reflect_r2,
         "gen-r2": cmd_gen_r2,
+        "keep-best": cmd_keep_best,
         "calibrate-hw": cmd_calibrate_hw,
         "score-and-audit": cmd_score_and_audit,
         "merge": cmd_merge,

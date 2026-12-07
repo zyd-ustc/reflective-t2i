@@ -1,4 +1,4 @@
-"""Unified CLI for reflective_t2i_v1 across Z-Image, SD3.5, and SenseNova-U1.5."""
+"""Unified CLI for reflective_t2i_v1 (Z-Image Base 6B & SD3.5-Large 8B)."""
 
 from __future__ import annotations
 
@@ -33,7 +33,10 @@ from qwen_latent_cot.reflective_t2i.evaluation.benchmark import save_strip
 from qwen_latent_cot.reflective_t2i.generators import build_generator, load_corrector_weights
 from qwen_latent_cot.reflective_t2i.observers import LocalHFObserver, OpenAIVLMObserver
 from qwen_latent_cot.reflective_t2i.training import LossConfig, RolloutConfig
-from qwen_latent_cot.reflective_t2i.training.dataset import ReflectiveEditPairDataset
+from qwen_latent_cot.reflective_t2i.training.dataset import (
+    PreencodedEditPairDataset,
+    ReflectiveEditPairDataset,
+)
 from qwen_latent_cot.reflective_t2i.training.train import (
     TrainConfig,
     cleanup_distributed,
@@ -66,33 +69,21 @@ def _build_transition_config(
     cfg: dict,
     *,
     rewind_progress: float | None = None,
-    restart_progress: float | None = None,
-    restart_source: str | None = None,
+    edit_cfg_scale: float | None = None,
+    edit_cfg_early_frac: float | None = None,
 ) -> TransitionConfig:
-    gcfg, rcfg, ccfg = cfg["generator"], cfg["reflection"], cfg["corrector"]
-    target_std_raw = rcfg.get("restart_target_std")
-    target_std = tuple(float(v) for v in target_std_raw) if target_std_raw is not None else None
-    rew_p = rewind_progress if rewind_progress is not None else rcfg.get("rewind_progress")
-    res_p = restart_progress if restart_progress is not None else rcfg.get("restart_progress")
-    res_src = restart_source or rcfg.get("restart_source", "native_tail")
+    rcfg, ccfg = cfg["reflection"], cfg["corrector"]
+    rew_p = rewind_progress if rewind_progress is not None else rcfg.get("rewind_progress", 0.06)
     return TransitionConfig(
         read_progress=float(rcfg["read_progress"]),
-        stop_progress=float(rcfg["stop_progress"]),
-        edit_cfg_scale=float(ccfg.get("edit_cfg_scale", 1.0)),
-        edit_cfg_early_frac=float(ccfg.get("edit_cfg_early_frac", 1.0)),
-        trust_region_rho=float(ccfg.get("trust_region_rho", 0.65)),
-        max_rollout_steps=int(rcfg["max_rollout_steps"]) if rcfg.get("max_rollout_steps") is not None else None,
-        bridge_cps_eta=float(rcfg.get("bridge_cps_eta", 0.0)),
         rewind_progress=float(rew_p) if rew_p is not None else None,
-        restart_progress=float(res_p) if res_p is not None else None,
-        restart_source=res_src,
-        draft_steps=int(rcfg.get("draft_steps", 2)),
-        restart_target_std=target_std,
-        restart_adain_max_scale=float(rcfg.get("restart_adain_max_scale", 1.8)),
-        self_ref_calibration=bool(rcfg.get("self_ref_calibration", False)),
-        spatial_mask_blend=bool(rcfg.get("spatial_mask_blend", False)),
-        native_guidance_scale=float(gcfg.get("guidance_scale", 4.0)),
-        native_cfg_interval=tuple(float(v) for v in gcfg.get("cfg_interval", (0.0, 0.80))),
+        stop_progress=float(rcfg["stop_progress"]),
+        edit_cfg_scale=float(edit_cfg_scale if edit_cfg_scale is not None else ccfg.get("edit_cfg_scale", 1.45)),
+        edit_cfg_mode=str(ccfg.get("edit_cfg_mode", "base_anchor")),  # type: ignore[arg-type]
+        edit_cfg_early_frac=float(
+            edit_cfg_early_frac if edit_cfg_early_frac is not None else ccfg.get("edit_cfg_early_frac", 1.0)
+        ),
+        trust_region_rho=float(ccfg.get("trust_region_rho", 1.3)),
     )
 
 
@@ -113,9 +104,18 @@ def cmd_train(args):
         rcfg["stop_progress"] = float(args.stop_progress)
     if args.init_weights is not None:
         ccfg["init_weights_path"] = args.init_weights
-    for key in ("rewind_min_progress", "rewind_prob", "rewind_non_move_prob", "move_oversample"):
+    for key in (
+        "fixed_start_progress",
+        "move_oversample",
+        "count_remove_oversample",
+        "count_add_oversample",
+        "short_target_prompt_prob",
+    ):
         if getattr(args, key) is not None:
             tcfg[key] = getattr(args, key)
+    for bkey in ("filter_style", "filter_ambiguous", "require_target_caption", "require_scene_in_cond"):
+        if getattr(args, bkey):
+            tcfg[bkey] = True
     if args.lora_rank is not None:
         ccfg["rank"] = int(args.lora_rank)
     if args.lora_alpha is not None:
@@ -130,6 +130,10 @@ def cmd_train(args):
         ccfg["include_text_kv"] = True
     if args.include_adaln:
         ccfg["include_adaln"] = True
+    if args.micro_batch_size is not None:
+        tcfg["micro_batch_size"] = int(args.micro_batch_size)
+    if args.preencoded_dir is not None:
+        tcfg["preencoded_dir"] = args.preencoded_dir
     if args.ema_decay is not None:
         tcfg["ema_decay"] = float(args.ema_decay)
     if args.weight_decay is not None:
@@ -138,12 +142,8 @@ def cmd_train(args):
         tcfg["lr_final"] = float(args.lr_final)
     if args.keep_checkpoints is not None:
         tcfg["keep_checkpoints"] = int(args.keep_checkpoints)
-    if args.loss_mode is not None:
-        tcfg["loss_mode"] = args.loss_mode
     if args.rollout_prob is not None:
         tcfg["rollout_prob"] = float(args.rollout_prob)
-    if args.grad_l1_lambda is not None:
-        tcfg["grad_l1_lambda"] = float(args.grad_l1_lambda)
     if args.delta_weight_lambda is not None:
         tcfg["delta_weight_lambda"] = float(args.delta_weight_lambda)
     if args.delta_weight_max is not None:
@@ -157,56 +157,76 @@ def cmd_train(args):
 
     device, rank, _, world = init_distributed(args.device)
     try:
-        adapter = build_generator(
-            cfg,
-            device,
-            attach_corrector=True,
-            config_root=ROOT,
+        adapter = build_generator(cfg, device, attach_corrector=True, config_root=ROOT)
+        preencoded_dir = args.preencoded_dir if args.preencoded_dir is not None else (
+            None if args.manifest is not None else tcfg.get("preencoded_dir")
         )
-        dataset = ReflectiveEditPairDataset(
-            args.manifest or tcfg["manifest_glob"],
-            width=int(gcfg["width"]),
-            height=int(gcfg["height"]),
-            split="train",
-            max_records=args.max_records if args.max_records is not None else tcfg.get("pilot_pairs"),
-            seed=int(args.seed),
-            verify_files=False,
-            move_oversample=int(tcfg.get("move_oversample", 1)),
-        )
-        grad_accum = int(args.grad_accum if args.grad_accum is not None else tcfg.get("grad_accum", 1))
-        max_steps = int(args.max_steps if args.max_steps is not None else tcfg.get("max_steps", 12000))
+        if preencoded_dir:
+            dataset = PreencodedEditPairDataset(
+                preencoded_dir,
+                split="train",
+                max_records=args.max_records if args.max_records is not None else tcfg.get("pilot_pairs"),
+                seed=int(args.seed),
+                move_oversample=int(tcfg.get("move_oversample", 2)),
+                count_remove_oversample=int(tcfg.get("count_remove_oversample", 3)),
+                count_add_oversample=int(tcfg.get("count_add_oversample", 1)),
+                filter_style=bool(tcfg.get("filter_style", True)),
+                filter_ambiguous=bool(tcfg.get("filter_ambiguous", True)),
+                require_target_caption=bool(tcfg.get("require_target_caption", True)),
+            )
+        else:
+            dataset = ReflectiveEditPairDataset(
+                args.manifest or tcfg["manifest_glob"],
+                width=int(gcfg["width"]),
+                height=int(gcfg["height"]),
+                split="train",
+                max_records=args.max_records if args.max_records is not None else tcfg.get("pilot_pairs"),
+                seed=int(args.seed),
+                verify_files=False,
+                move_oversample=int(tcfg.get("move_oversample", 2)),
+                count_remove_oversample=int(tcfg.get("count_remove_oversample", 3)),
+                count_add_oversample=int(tcfg.get("count_add_oversample", 1)),
+                filter_style=bool(tcfg.get("filter_style", True)),
+                filter_ambiguous=bool(tcfg.get("filter_ambiguous", True)),
+                require_target_caption=bool(tcfg.get("require_target_caption", True)),
+            )
+        grad_accum = int(args.grad_accum if args.grad_accum is not None else tcfg.get("grad_accum", 2))
+        micro_batch_size = int(tcfg.get("micro_batch_size", 2))
+        max_steps = int(args.max_steps if args.max_steps is not None else tcfg.get("max_steps", 5000))
         save_every = int(args.save_every if args.save_every is not None else tcfg.get("save_every", 1000))
         train_cfg = TrainConfig(
-            lr=float(args.lr if args.lr is not None else tcfg.get("lr", 5e-5)),
-            lr_final=float(tcfg.get("lr_final", 5e-6)),
+            lr=float(args.lr if args.lr is not None else tcfg.get("lr", 1.5e-4)),
+            lr_final=float(tcfg.get("lr_final", 1.5e-5)),
             warmup_steps=int(args.warmup_steps if args.warmup_steps is not None else tcfg.get("warmup_steps", 200)),
-            weight_decay=float(tcfg.get("weight_decay", 0.0)),
+            weight_decay=float(tcfg.get("weight_decay", 0.01)),
             betas=tuple(float(b) for b in (args.betas.split(",") if args.betas else tcfg.get("betas", (0.9, 0.95)))),
             ema_decay=float(tcfg.get("ema_decay", 0.999)),
             grad_accum=grad_accum,
+            micro_batch_size=micro_batch_size,
             condition_mode=ccfg.get("condition_mode", "native_prompt_plus_feedback"),
+            short_target_prompt_prob=float(tcfg.get("short_target_prompt_prob", 0.5)),
+            require_scene_in_cond=bool(tcfg.get("require_scene_in_cond", True)),
             save_every=save_every,
-            keep_checkpoints=int(tcfg.get("keep_checkpoints", 4)),
+            keep_checkpoints=int(tcfg.get("keep_checkpoints", 5)),
             log_every=int(args.log_every),
             seed=int(args.seed),
             rollout=RolloutConfig(
                 read_progress=float(rcfg["read_progress"]),
+                fixed_start_progress=float(tcfg.get("fixed_start_progress", rcfg.get("rewind_progress", 0.06))),
                 train_max_progress=float(rcfg["stop_progress"]),
-                tau_margin=float(tcfg.get("tau_margin", 0.04)),
-                rewind_min_progress=tcfg.get("rewind_min_progress"),
-                rewind_prob=float(tcfg.get("rewind_prob", 0.0)),
-                rewind_non_move_prob=float(tcfg.get("rewind_non_move_prob", 0.0)),
-                bridge_start_prob=float(tcfg.get("bridge_start_prob", 0.25)),
+                tau_margin=float(tcfg.get("tau_margin", 0.015)),
+                bridge_start_prob=float(tcfg.get("bridge_start_prob", 0.30)),
                 rollout_prob=float(tcfg.get("rollout_prob", 0.20)),
-                rollout_warmup_steps=int(args.rollout_warmup_steps if args.rollout_warmup_steps is not None else tcfg.get("rollout_warmup_steps", 1500)),
+                rollout_warmup_steps=int(
+                    args.rollout_warmup_steps if args.rollout_warmup_steps is not None else tcfg.get("rollout_warmup_steps", 600)
+                ),
                 rollout_max_steps=int(tcfg.get("rollout_max_steps", 3)),
+                rollout_use_native_grid=bool(tcfg.get("rollout_use_native_grid", True)),
                 edit_prompt_dropout=float(tcfg.get("edit_prompt_dropout", 0.10)),
             ),
             loss=LossConfig(
-                mode=str(tcfg.get("loss_mode", "vel_mse_plus_grad_l1")),
-                delta_weight_lambda=float(tcfg.get("delta_weight_lambda", 1.0)),
+                delta_weight_lambda=float(tcfg.get("delta_weight_lambda", 1.5)),
                 delta_weight_max=float(tcfg.get("delta_weight_max", 3.0)),
-                grad_l1_lambda=float(tcfg.get("grad_l1_lambda", 0.25)),
             ),
         )
         summary = train_corrector(
@@ -248,7 +268,7 @@ def cmd_probe_progress(args):
         prompts,
         candidate_progress=candidates,
         guidance_scale=float(cfg["generator"].get("guidance_scale", 4.0)),
-        lookahead_steps=int(cfg["reflection"].get("lookahead_steps", 4)),
+        lookahead_steps=int(cfg["reflection"].get("lookahead_steps", 3)),
         seed=int(args.seed),
         out_dir=args.out,
     )
@@ -324,8 +344,8 @@ def cmd_eval_pairs(args):
         _build_transition_config(
             cfg,
             rewind_progress=args.rewind_progress,
-            restart_progress=args.restart_progress,
-            restart_source=args.restart_source,
+            edit_cfg_scale=args.edit_cfg_scale,
+            edit_cfg_early_frac=args.edit_cfg_early_frac,
         )
     )
     null_cond = adapter.encode_prompt(None)
@@ -371,7 +391,9 @@ def cmd_eval_pairs(args):
             src_pil = Image.fromarray(((sample["source_rgb"].clamp(-1, 1) + 1) * 127.5).round().to(torch.uint8).permute(1, 2, 0).numpy())
             tar_pil = Image.fromarray(((sample["target_rgb"].clamp(-1, 1) + 1) * 127.5).round().to(torch.uint8).permute(1, 2, 0).numpy())
             edit_pil = adapter.decode_preview(final_lat)
-            clean_pil = adapter.decode_preview(tr.clean_target_est)
+            clean_pil = adapter.decode_preview(
+                adapter.predict_clean(tr.state.tensor, p_stop, tail_cond, use_corrector=False)
+            )
 
             src_path = img_dir / f"{safe}_src.png"
             edit_path = img_dir / f"{safe}_edit.png"
@@ -403,7 +425,7 @@ def cmd_eval_pairs(args):
                 "bg_l1": round(bg_l1, 5),
                 "hf_edit": round(hf_edit, 5),
                 "hf_ratio": round(hf_edit / max(hf_src, 1e-5), 4),
-                "edit_clean_rms": tr.telemetry["edit_clean_rms"],
+                "state_delta_rms": tr.telemetry["state_delta_rms"],
             }
             with shard_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -412,7 +434,7 @@ def cmd_eval_pairs(args):
 
 
 def cmd_score_pairs(args):
-    """Score eval-pairs outputs side-by-side with independent local Qwen3-VL-8B-Instruct."""
+    """Score eval-pairs outputs side-by-side with an external local VLM judge."""
     out_dir = Path(args.out).resolve()
     rows = []
     for p in sorted(out_dir.glob("eval_rank*.jsonl")):
@@ -445,14 +467,9 @@ def cmd_infer(args):
 
     gcfg, rcfg, ccfg = cfg["generator"], cfg["reflection"], cfg["corrector"]
     ocfg = cfg.get("observer", {})
-    if args.disable_escalation:
-        esc_rew = None
-    elif args.escalation_rewind_progress is not None:
-        esc_rew = float(args.escalation_rewind_progress)
-    else:
-        esc_rew = rcfg.get("escalation_rewind_progress")
-
     compact_flag = bool(rcfg.get("compact_schema", True))
+    stateful_r2 = bool(args.stateful_r2) if args.stateful_r2 is not None else bool(rcfg.get("stateful_r2", True))
+    keep_best_mode = str(args.keep_best_mode) if args.keep_best_mode is not None else str(rcfg.get("keep_best_mode", "r2_only"))
     pipe = ReflectiveT2IPipeline(
         adapter,
         observer,
@@ -460,26 +477,27 @@ def cmd_infer(args):
             read_progress=float(rcfg["read_progress"]),
             stop_progress=float(rcfg["stop_progress"]),
             lookahead_steps=int(
-                args.lookahead_steps if args.lookahead_steps is not None else rcfg.get("lookahead_steps", 2)
+                args.lookahead_steps if args.lookahead_steps is not None else rcfg.get("lookahead_steps", 3)
             ),
-            lookahead_use_heun=bool(rcfg.get("lookahead_use_heun", False)),
             reuse_preview_step=bool(rcfg.get("reuse_preview_step", True)),
             guidance_scale=float(gcfg.get("guidance_scale", 4.0)),
             cfg_interval=tuple(float(v) for v in gcfg.get("cfg_interval", (0.0, 0.80))),
             max_corrections=int(args.max_corrections if args.max_corrections is not None else rcfg.get("max_corrections", 2)),
-            escalation_rewind_progress=float(esc_rew) if esc_rew is not None else None,
             condition_mode=ccfg.get("condition_mode", "native_prompt_plus_feedback"),
             use_rewrite_in_tail=bool(rcfg.get("use_rewrite_in_tail", True)),
+            stateful_r2=stateful_r2,
+            keep_best_mode=keep_best_mode,  # type: ignore[arg-type]
+            keep_best_max_tokens=int(rcfg.get("keep_best_max_tokens", 48)),
             transition=_build_transition_config(
                 cfg,
                 rewind_progress=args.rewind_progress,
-                restart_progress=args.restart_progress,
-                restart_source=args.restart_source,
+                edit_cfg_scale=args.edit_cfg_scale,
+                edit_cfg_early_frac=args.edit_cfg_early_frac,
             ),
             reflection=ReflectionPolicyConfig(
                 confidence_threshold=float(rcfg.get("confidence_threshold", 0.75)),
                 compact_schema=compact_flag,
-                max_new_tokens=int(ocfg.get("max_new_tokens", 144 if compact_flag else 384)),
+                max_new_tokens=int(ocfg.get("max_new_tokens", 192)),
             ),
         ),
     )
@@ -516,11 +534,13 @@ def main():
     st.add_argument("--config", required=True)
     st.add_argument("--out", required=True)
     st.add_argument("--manifest", default=None)
+    st.add_argument("--preencoded-dir", default=None)
     st.add_argument("--max-records", type=int, default=None)
     st.add_argument("--max-steps", type=int, default=None)
     st.add_argument("--save-every", type=int, default=None)
     st.add_argument("--log-every", type=int, default=20)
     st.add_argument("--grad-accum", type=int, default=None)
+    st.add_argument("--micro-batch-size", type=int, default=None)
     st.add_argument("--lr", type=float, default=None)
     st.add_argument("--lr-final", type=float, default=None)
     st.add_argument("--weight-decay", type=float, default=None)
@@ -539,10 +559,8 @@ def main():
     st.add_argument("--include-adaln", action="store_true")
     st.add_argument("--ema-decay", type=float, default=None)
     st.add_argument("--betas", default=None)
-    st.add_argument("--loss-mode", default=None)
     st.add_argument("--rollout-prob", type=float, default=None)
     st.add_argument("--rollout-warmup-steps", type=int, default=None)
-    st.add_argument("--grad-l1-lambda", type=float, default=None)
     st.add_argument("--delta-weight-lambda", type=float, default=None)
     st.add_argument("--delta-weight-max", type=float, default=None)
     st.add_argument("--edit-prompt-dropout", type=float, default=None)
@@ -552,16 +570,21 @@ def main():
     st.add_argument("--device", default="npu:0")
     st.add_argument("--seed", type=int, default=31)
     st.add_argument("--init-weights", default=None)
-    st.add_argument("--rewind-min-progress", type=float, default=None)
-    st.add_argument("--rewind-prob", type=float, default=None)
-    st.add_argument("--rewind-non-move-prob", type=float, default=None)
+    st.add_argument("--fixed-start-progress", type=float, default=None)
     st.add_argument("--move-oversample", type=int, default=None)
+    st.add_argument("--count-remove-oversample", type=int, default=None)
+    st.add_argument("--count-add-oversample", type=int, default=None)
+    st.add_argument("--short-target-prompt-prob", type=float, default=None)
+    st.add_argument("--filter-style", action="store_true")
+    st.add_argument("--filter-ambiguous", action="store_true")
+    st.add_argument("--require-target-caption", action="store_true")
+    st.add_argument("--require-scene-in-cond", action="store_true")
     st.set_defaults(func=cmd_train)
 
     sp = sub.add_parser("probe-progress")
     sp.add_argument("--config", required=True)
     sp.add_argument("--out", required=True)
-    sp.add_argument("--candidates", default="0.24,0.30,0.36")
+    sp.add_argument("--candidates", default="0.1273,0.16,0.20,0.24")
     sp.add_argument("--num-prompts", type=int, default=6)
     sp.add_argument("--width", type=int, default=512)
     sp.add_argument("--height", type=int, default=512)
@@ -581,9 +604,8 @@ def main():
     se.add_argument("--lora-rank", type=int, default=None)
     se.add_argument("--layer-scope", default=None)
     se.add_argument("--edit-cfg-scale", type=float, default=None)
+    se.add_argument("--edit-cfg-early-frac", type=float, default=None)
     se.add_argument("--rewind-progress", type=float, default=None)
-    se.add_argument("--restart-progress", type=float, default=None)
-    se.add_argument("--restart-source", choices=["native_tail", "fast_draft", "exit_clean", "corrector_clean"], default=None)
     se.add_argument("--n-add", type=int, default=40)
     se.add_argument("--n-remove", type=int, default=20)
     se.add_argument("--n-attr", type=int, default=20)
@@ -614,11 +636,11 @@ def main():
     si.add_argument("--oracle-instruction", default=None)
     si.add_argument("--shuffled-instruction", default=None)
     si.add_argument("--rewind-progress", type=float, default=None)
-    si.add_argument("--escalation-rewind-progress", type=float, default=None)
-    si.add_argument("--disable-escalation", action="store_true")
+    si.add_argument("--edit-cfg-scale", type=float, default=None)
+    si.add_argument("--edit-cfg-early-frac", type=float, default=None)
     si.add_argument("--lookahead-steps", type=int, default=None)
-    si.add_argument("--restart-progress", type=float, default=None)
-    si.add_argument("--restart-source", choices=["native_tail", "fast_draft", "exit_clean", "corrector_clean"], default=None)
+    si.add_argument("--stateful-r2", action=argparse.BooleanOptionalAction, default=None)
+    si.add_argument("--keep-best-mode", choices=["none", "r2_only", "r1_and_r2"], default=None)
     si.add_argument("--device", default="npu:0")
     si.add_argument("--out", required=True)
     si.set_defaults(func=cmd_infer)

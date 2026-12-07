@@ -1,4 +1,4 @@
-"""Launch reflective_t2i_v1 large-scale 64-NPU DDP training on four 16-chip ModelArts workers (modelarts-64b)."""
+"""Launch reflective_t2i_v1 64-NPU DDP training on four 16-chip workers."""
 
 from __future__ import annotations
 
@@ -12,16 +12,9 @@ import time
 
 CODE = Path(__file__).resolve().parent.parent
 WORKSPACE = Path(os.environ.get("REFLECTIVE_WORKSPACE", CODE.parents[1]))
-DEFAULT_PY = str(WORKSPACE / "venvs/u15-NPU/bin/python")
-DEFAULT_ZIMAGE_CORE = "/data/zyd_workspace/zimage-isochronic-correction/src"
-DEFAULT_SD35_DEPS = str(WORKSPACE / "venvs/sd35-deps")
-
-
-def _hosts() -> list[str]:
-    hosts = [item.strip() for item in os.environ.get("VC_WORKER_HOSTS", "").split(",") if item.strip()]
-    if len(hosts) != 4:
-        raise ValueError(f"Expected 4 hosts in VC_WORKER_HOSTS for modelarts-64b, got {len(hosts)}")
-    return hosts
+DEFAULT_PY = os.environ.get("REFLECTIVE_PY", str(WORKSPACE / "venvs/u15-NPU/bin/python"))
+DEFAULT_ZIMAGE_CORE = os.environ.get("ZIMAGE_CORE_SRC", "/data/zyd_workspace/zimage-isochronic-correction/src")
+DEFAULT_SD35_DEPS = os.environ.get("SD35_DEPS_PATH", str(WORKSPACE / "venvs/sd35-deps"))
 
 
 def _remote(host: str, index: int, command: str) -> list[str]:
@@ -74,7 +67,6 @@ def _wait_all_idle(hosts: list[str], timeout_s: int = 180) -> None:
 def _wait_for_run(hosts: list[str], output: Path, log_dir: Path, poll_s: int = 30) -> None:
     pid_file = log_dir / "node0.pid"
     complete_file = output / "complete.json"
-    # Wait briefly for node0.pid to appear
     for _ in range(30):
         if pid_file.exists():
             break
@@ -102,19 +94,25 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", required=True, help="Path to reflective_t2i_v1 64-NPU JSON config")
     p.add_argument("--output", required=True, help="Output directory for checkpoints and logs")
-    p.add_argument("--stage2", action="store_true", help="Apply cfg['stage2_anneal'] overrides")
     p.add_argument("--manifest", default=None, help="Optional manifest glob override")
+    p.add_argument("--preencoded-dir", default=None, help="Optional pre-encoded bf16 latent directory")
     p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--save-every", type=int, default=None)
     p.add_argument("--grad-accum", type=int, default=None)
+    p.add_argument("--micro-batch-size", type=int, default=None)
     p.add_argument("--lr", type=float, default=None)
     p.add_argument("--lr-final", type=float, default=None)
     p.add_argument("--warmup-steps", type=int, default=None)
     p.add_argument("--rollout-warmup-steps", type=int, default=None)
     p.add_argument("--move-oversample", type=int, default=None)
-    p.add_argument("--rewind-min-progress", type=float, default=None)
-    p.add_argument("--rewind-prob", type=float, default=None)
-    p.add_argument("--rewind-non-move-prob", type=float, default=None)
+    p.add_argument("--count-remove-oversample", type=int, default=None)
+    p.add_argument("--count-add-oversample", type=int, default=None)
+    p.add_argument("--short-target-prompt-prob", type=float, default=None)
+    p.add_argument("--filter-style", action="store_true")
+    p.add_argument("--filter-ambiguous", action="store_true")
+    p.add_argument("--require-target-caption", action="store_true")
+    p.add_argument("--require-scene-in-cond", action="store_true")
+    p.add_argument("--fixed-start-progress", type=float, default=None)
     p.add_argument("--init-weights", default=None, help="Warm-start corrector EMA weights (.pt)")
     p.add_argument("--resume", default=None)
     p.add_argument("--master-port", type=int, default=30051)
@@ -131,30 +129,45 @@ def main() -> None:
         raise ValueError(f"Expected reflective_t2i_v1 config, got {cfg.get('protocol')}")
 
     tcfg = dict(cfg["training"])
-    if args.stage2:
-        tcfg.update(cfg.get("stage2_anneal", {}))
 
     vc_hosts = [item.strip() for item in os.environ.get("VC_WORKER_HOSTS", "").split(",") if item.strip()]
     hosts = vc_hosts if (not args.dry_run or len(vc_hosts) == 4) else ["node0", "node1", "node2", "node3"]
     if len(hosts) != 4:
-        raise ValueError(f"Expected 4 hosts in VC_WORKER_HOSTS for modelarts-64b, got {len(hosts)}")
+        raise ValueError(f"Expected 4 hosts in VC_WORKER_HOSTS, got {len(hosts)}")
     output = Path(args.output).resolve()
     log_dir = output.with_name(output.name + "_logs")
     code = Path(args.code).resolve()
     helper = code / "scripts/start_train_node.py"
 
     manifest = args.manifest or tcfg.get("manifest_glob")
-    max_steps = args.max_steps if args.max_steps is not None else int(tcfg.get("max_steps", 9375))
-    save_every = args.save_every if args.save_every is not None else int(tcfg.get("save_every", 1875))
-    grad_accum = args.grad_accum if args.grad_accum is not None else int(tcfg.get("grad_accum", 1))
+    preencoded_dir = args.preencoded_dir if args.preencoded_dir is not None else (
+        None if args.manifest is not None else tcfg.get("preencoded_dir")
+    )
+    max_steps = args.max_steps if args.max_steps is not None else int(tcfg.get("max_steps", 5000))
+    save_every = args.save_every if args.save_every is not None else int(tcfg.get("save_every", 1000))
+    grad_accum = args.grad_accum if args.grad_accum is not None else int(tcfg.get("grad_accum", 2))
+    micro_batch_size = args.micro_batch_size if args.micro_batch_size is not None else tcfg.get("micro_batch_size", 2)
     lr = args.lr if args.lr is not None else tcfg.get("lr")
     lr_final = args.lr_final if args.lr_final is not None else tcfg.get("lr_final")
     warmup_steps = args.warmup_steps if args.warmup_steps is not None else tcfg.get("warmup_steps")
     rollout_warmup_steps = args.rollout_warmup_steps if args.rollout_warmup_steps is not None else tcfg.get("rollout_warmup_steps")
     move_oversample = args.move_oversample if args.move_oversample is not None else tcfg.get("move_oversample")
-    rewind_min = args.rewind_min_progress if args.rewind_min_progress is not None else tcfg.get("rewind_min_progress")
-    rewind_prob = args.rewind_prob if args.rewind_prob is not None else tcfg.get("rewind_prob")
-    rewind_non_move = args.rewind_non_move_prob if args.rewind_non_move_prob is not None else tcfg.get("rewind_non_move_prob")
+    count_remove_oversample = (
+        args.count_remove_oversample if args.count_remove_oversample is not None else tcfg.get("count_remove_oversample")
+    )
+    count_add_oversample = (
+        args.count_add_oversample if args.count_add_oversample is not None else tcfg.get("count_add_oversample")
+    )
+    short_target_prompt_prob = (
+        args.short_target_prompt_prob
+        if args.short_target_prompt_prob is not None
+        else tcfg.get("short_target_prompt_prob")
+    )
+    filter_style = bool(args.filter_style or tcfg.get("filter_style", True))
+    filter_ambiguous = bool(args.filter_ambiguous or tcfg.get("filter_ambiguous", True))
+    require_target_caption = bool(args.require_target_caption or tcfg.get("require_target_caption", True))
+    require_scene_in_cond = bool(args.require_scene_in_cond or tcfg.get("require_scene_in_cond", True))
+    fixed_start = args.fixed_start_progress if args.fixed_start_progress is not None else tcfg.get("fixed_start_progress")
 
     py_path = f"{code}:{cfg['generator'].get('zimage_core_src') or DEFAULT_ZIMAGE_CORE}:{DEFAULT_SD35_DEPS}"
     launch_env = {
@@ -186,8 +199,12 @@ def main() -> None:
             "--grad-accum", str(grad_accum),
             "--device", "npu:0",
         ]
-        if manifest:
+        if preencoded_dir:
+            cmd += ["--preencoded-dir", str(preencoded_dir)]
+        elif manifest:
             cmd += ["--manifest", str(manifest)]
+        if micro_batch_size is not None:
+            cmd += ["--micro-batch-size", str(micro_batch_size)]
         if lr is not None:
             cmd += ["--lr", str(lr)]
         if lr_final is not None:
@@ -198,12 +215,22 @@ def main() -> None:
             cmd += ["--rollout-warmup-steps", str(rollout_warmup_steps)]
         if move_oversample is not None:
             cmd += ["--move-oversample", str(move_oversample)]
-        if rewind_min is not None:
-            cmd += ["--rewind-min-progress", str(rewind_min)]
-        if rewind_prob is not None:
-            cmd += ["--rewind-prob", str(rewind_prob)]
-        if rewind_non_move is not None:
-            cmd += ["--rewind-non-move-prob", str(rewind_non_move)]
+        if count_remove_oversample is not None:
+            cmd += ["--count-remove-oversample", str(count_remove_oversample)]
+        if count_add_oversample is not None:
+            cmd += ["--count-add-oversample", str(count_add_oversample)]
+        if short_target_prompt_prob is not None:
+            cmd += ["--short-target-prompt-prob", str(short_target_prompt_prob)]
+        if filter_style:
+            cmd += ["--filter-style"]
+        if filter_ambiguous:
+            cmd += ["--filter-ambiguous"]
+        if require_target_caption:
+            cmd += ["--require-target-caption"]
+        if require_scene_in_cond:
+            cmd += ["--require-scene-in-cond"]
+        if fixed_start is not None:
+            cmd += ["--fixed-start-progress", str(fixed_start)]
         if args.init_weights:
             cmd += ["--init-weights", str(Path(args.init_weights).resolve())]
         if args.resume:

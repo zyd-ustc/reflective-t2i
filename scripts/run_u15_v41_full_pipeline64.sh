@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Unattended end-to-end 64-NPU SenseNova-U1.5-8B-MoT (Pixel-Space UMM) v4.1 Pipeline:
+#   Optional Pre-Stage (WAIT_FOR_BAGEL=1):
+#     Wait for SD3.5 and BAGEL full pipelines to finish & all 64 NPUs idle, then ensure
+#     latest verified code from SYNC_FROM_DIR is synced into REFLECTIVE_CODE (if provided).
 #   Note: Pixel-space U1.5 has NO VAE -> streams directly from Phase-2 clean manifests (zero pre-encoding!).
 #   Stage 1: 64-NPU 1-Epoch DDP training (5,000 steps, global_batch=256, [0.06, 0.16], GEN-MoT LoRA no_tail2)
 #   Stage 2: 64-NPU Full 3-Bench Suite (GenEval 553 + GenEval++ 280 + GenEval2 800, U15SelfObserver) + 8B Audit + HW Cal (ef=1.0)
@@ -12,6 +15,9 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
 : "${VC_WORKER_HOSTS:?Set VC_WORKER_HOSTS to 4 comma-separated worker hostnames}"
 
 CODE="${REFLECTIVE_CODE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SYNC_FROM_DIR="${SYNC_FROM_DIR:-}"
+WAIT_FOR_BAGEL="${WAIT_FOR_BAGEL:-0}"
+BAGEL_DONE_MARKER="${BAGEL_DONE_MARKER:-/data/zyd_workspace/outputs/BAGEL_V41_MODEA_ALL_DONE.json}"
 U15_PY="${REFLECTIVE_PY:-/data/zyd_workspace/bagel-LatentCoT/venvs/u15-NPU/bin/python}"
 SCORE_PY="${REFLECTIVE_SCORE_PY:-/data/zyd_workspace/bagel-LatentCoT/envs/qwen3vl-score/bin/python}"
 ZIMAGE_CORE_SRC="${ZIMAGE_CORE_SRC:-/data/zyd_workspace/zimage-isochronic-correction/src}"
@@ -87,6 +93,54 @@ run_all_64() {
 echo "[$(date '+%F %T')] ============================================================"
 echo "[$(date '+%F %T')] START UNATTENDED 64-NPU SENSENOVA-U1.5-8B-MoT v4.1 PIPELINE"
 echo "[$(date '+%F %T')] ============================================================"
+
+# ------------------------------------------------------------------
+# Optional Pre-Stage: Wait for SD3.5 -> BAGEL pipelines & sync code
+# ------------------------------------------------------------------
+if [ "$WAIT_FOR_BAGEL" = "1" ]; then
+  echo "[$(date '+%F %T')] [Pre-Stage] Waiting for active SD3.5 / BAGEL pipelines to finish..."
+  tick=0
+  while pgrep -f "[r]un_sd35_v41_full_pipeline64.sh" >/dev/null 2>&1 || pgrep -f "[r]un_bagel_v41_full_pipeline64.sh" >/dev/null 2>&1; do
+    if [ $(( tick % 10 )) -eq 0 ]; then
+      sd35_up=$(pgrep -f "[r]un_sd35_v41_full_pipeline64.sh" >/dev/null 2>&1 && echo "running" || echo "done")
+      bagel_up=$(pgrep -f "[r]un_bagel_v41_full_pipeline64.sh" >/dev/null 2>&1 && echo "running" || echo "done")
+      echo "[$(date '+%F %T')] [Pre-Stage] Upstream status: SD3.5=${sd35_up}, BAGEL=${bagel_up} (tick=${tick}, sleeping 60s)..."
+    fi
+    tick=$(( tick + 1 ))
+    sleep 60
+  done
+  if [ -f "$BAGEL_DONE_MARKER" ]; then
+    echo "[$(date '+%F %T')] [Pre-Stage] BAGEL completion marker detected: ${BAGEL_DONE_MARKER}"
+  else
+    echo "[$(date '+%F %T')] [Pre-Stage] WARNING: Upstream pipelines exited without ${BAGEL_DONE_MARKER}; proceeding once all 64 NPUs are idle."
+  fi
+  wait_all_idle 900
+fi
+
+if [ -n "$SYNC_FROM_DIR" ] && [ "$(readlink -f "$SYNC_FROM_DIR")" != "$(readlink -f "$CODE")" ]; then
+  echo "[$(date '+%F %T')] [Pre-Stage] Ensuring verified v4.1 code synced: ${SYNC_FROM_DIR} -> ${CODE}"
+  tar -cf - \
+    --exclude='.git' \
+    --exclude='__pycache__' \
+    --exclude='.pytest_cache' \
+    --exclude='*.pyc' \
+    -C "${SYNC_FROM_DIR}" . | tar -xf - -C "${CODE}"
+  echo "[$(date '+%F %T')] [Pre-Stage] Running post-sync unit tests in ${CODE}..."
+  PYTHONPATH="${PYPATH}" "$U15_PY" -m pytest -q "${CODE}/tests/test_reflective_t2i.py"
+fi
+
+if [ ! -f "$CFG" ]; then
+  echo "ERROR: Missing U1.5 config: ${CFG}" >&2
+  exit 1
+fi
+if [ ! -f "/data/zyd_workspace/models/SenseNova-U1.5-8B-MoT/model.safetensors.index.json" ]; then
+  echo "ERROR: Missing SenseNova-U1.5 weights: /data/zyd_workspace/models/SenseNova-U1.5-8B-MoT/model.safetensors.index.json" >&2
+  exit 1
+fi
+if [ ! -f "/data/zyd_workspace/bagel-LatentCoT/code/SenseNova-U1/src/sensenova_u1/__init__.py" ]; then
+  echo "ERROR: Missing SenseNova-U1 source: /data/zyd_workspace/bagel-LatentCoT/code/SenseNova-U1/src/sensenova_u1/__init__.py" >&2
+  exit 1
+fi
 
 # ------------------------------------------------------------------
 # Stage 1: 64-NPU SenseNova-U1.5 v4.1 1-Epoch DDP Training (5,000 steps)

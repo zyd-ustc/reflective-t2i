@@ -99,6 +99,23 @@ def _load_vae_encoder(cfg: dict[str, Any], device: str):
 
         return _encode, "bfloat16"
 
+    if adapter_name == "bagel_mot":
+        from qwen_latent_cot.reflective_t2i.generators.bagel import import_bagel_modules
+
+        mods = import_bagel_modules(g.get("source_path"))
+        ae_path = Path(g["model_path"]) / "ae.safetensors"
+        vae, _ = mods["load_ae"](local_path=str(ae_path))
+        if hasattr(vae, "reg") and hasattr(vae.reg, "sample"):
+            vae.reg.sample = False
+        vae = vae.to(device=dev, dtype=dtype).eval().requires_grad_(False)
+
+        @torch.no_grad()
+        def _encode(rgb_bchw: torch.Tensor) -> torch.Tensor:
+            lat = vae.encode(rgb_bchw.to(device=dev, dtype=dtype))
+            return lat.to(dtype=torch.bfloat16)
+
+        return _encode, "bfloat16"
+
     raise ValueError(f"Unsupported adapter for VAE latent pre-encoding: {adapter_name}")
 
 

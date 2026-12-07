@@ -41,7 +41,7 @@ from qwen_latent_cot.reflective_t2i.core import (
 )
 from qwen_latent_cot.reflective_t2i.evaluation import compute_hf_grad
 from qwen_latent_cot.reflective_t2i.generators import build_generator, load_corrector_weights
-from qwen_latent_cot.reflective_t2i.observers import LocalHFObserver
+from qwen_latent_cot.reflective_t2i.observers import BagelSelfObserver, LocalHFObserver
 
 MODEL_8B = "/data/zyd_workspace/models/Qwen3-VL-8B-Instruct"
 DEFAULT_ZIMAGE_CORE = "/data/zyd_workspace/zimage-isochronic-correction/src"
@@ -160,6 +160,17 @@ def _build_pipeline_config(
             max_new_tokens=int(cfg.get("observer", {}).get("max_new_tokens", 192)),
         ),
     )
+
+
+def _build_reflection_observer(cfg: dict[str, Any], device: str) -> tuple[ObserverBackend, str]:
+    ocfg = cfg.get("observer", {})
+    backend = str(ocfg.get("backend", "local_hf"))
+    if backend == "bagel_self":
+        ad = build_generator(
+            cfg, device, attach_corrector=False, default_zimage_src=DEFAULT_ZIMAGE_CORE, config_root=ROOT
+        )
+        return BagelSelfObserver(ad), "BAGEL-7B-MoT Self-Observer (UND, zero extra weights)"
+    return LocalHFObserver(MODEL_8B, device=device, disable_thinking=True), "Qwen3-VL-8B-Instruct (compact, disable_thinking=True)"
 
 
 def _setup_device(device: str) -> str:
@@ -398,7 +409,7 @@ def cmd_reflect_r1(args):
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
 
     device = _setup_device(args.device)
-    observer = LocalHFObserver(MODEL_8B, device=device, disable_thinking=True)
+    observer, obs_label = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(
         ReflectionPolicyConfig(
             confidence_threshold=float(rcfg.get("confidence_threshold", 0.75)),
@@ -424,7 +435,7 @@ def cmd_reflect_r1(args):
             _sync(device)
             times.append(time.perf_counter() - t0)
         cal = {
-            "vlm": "Qwen3-VL-8B-Instruct (compact, disable_thinking=True)",
+            "vlm": obs_label,
             "trials": len(times),
             "t_vlm_compact_sec": round(float(np.mean(times)), 4),
             "t_vlm_compact_std_sec": round(float(np.std(times)), 4),
@@ -598,7 +609,7 @@ def cmd_reflect_r2(args):
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
 
     device = _setup_device(args.device)
-    observer = LocalHFObserver(MODEL_8B, device=device, disable_thinking=True)
+    observer, _ = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(
         ReflectionPolicyConfig(
             confidence_threshold=float(rcfg.get("confidence_threshold", 0.75)),
@@ -791,7 +802,7 @@ def cmd_keep_best(args):
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
 
     device = _setup_device(args.device)
-    observer = LocalHFObserver(MODEL_8B, device=device, disable_thinking=True)
+    observer, _ = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(
         ReflectionPolicyConfig(
             confidence_threshold=float(rcfg.get("confidence_threshold", 0.75)),
@@ -1268,6 +1279,7 @@ def cmd_merge(args):
     model_title = {
         "z_image_s3dit": "Z-Image Base 6B",
         "diffusers_sd35": "SD3.5-Large 8B",
+        "bagel_mot": "BAGEL-7B-MoT (UMM)",
     }.get(adapter_tag, adapter_tag)
     md = [
         f"# Reflective T2I — {model_title} Unified `LoRA` 1-Epoch Evaluation Report",

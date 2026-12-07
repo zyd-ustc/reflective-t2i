@@ -40,6 +40,7 @@ from scripts.bench_reflective64 import (
     MODEL_8B,
     VISUAL_AUDIT_SYSTEM,
     VISUAL_AUDIT_USER,
+    _build_reflection_observer,
     _build_scorer,
     _load_jsonl_shards,
     _pil_hf,
@@ -110,7 +111,7 @@ def cmd_b_posthoc_ref1(args) -> None:
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
 
     device = _setup_device(args.device)
-    observer = LocalHFObserver(MODEL_8B, device=device, disable_thinking=True)
+    observer = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(
         ReflectionPolicyConfig(
             confidence_threshold=float(cfg["reflection"].get("confidence_threshold", 0.75)),
@@ -209,7 +210,7 @@ def cmd_b_posthoc_ref2(args) -> None:
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
 
     device = _setup_device(args.device)
-    observer = LocalHFObserver(MODEL_8B, device=device, disable_thinking=True)
+    observer = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(
         ReflectionPolicyConfig(
             confidence_threshold=float(cfg["reflection"].get("confidence_threshold", 0.75)),
@@ -297,7 +298,8 @@ def cmd_b_posthoc_gen2(args) -> None:
 
 
 def cmd_b_keep_best(args) -> None:
-    """Fair Keep-Best for BOTH `B_R2` (step-20) and `B_posthoc_R2` using identical Qwen3-VL-8B comparator."""
+    """Fair Keep-Best for BOTH `B_R2` (step-20) and `B_posthoc_R2` using the config's reflection observer."""
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     base_dir = Path(args.reuse_baseline_dir).resolve()
     out_dir = Path(args.out).resolve()
     cases = _load_cases(base_dir)
@@ -313,7 +315,7 @@ def cmd_b_keep_best(args) -> None:
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
 
     device = _setup_device(args.device)
-    observer = LocalHFObserver(MODEL_8B, device=device, disable_thinking=True)
+    observer = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(ReflectionPolicyConfig(compact_schema=True))
 
     for pos, case in enumerate(mine, 1):

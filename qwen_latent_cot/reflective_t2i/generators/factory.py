@@ -1,4 +1,4 @@
-"""Unified GeneratorAdapter factory & checkpoint loader for Z-Image and SD3.5."""
+"""Unified GeneratorAdapter factory & checkpoint loader for Z-Image, SD3.5, and BAGEL-7B-MoT."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+from .bagel import BagelAdapter, BagelConfig
 from .base import GeneratorAdapter
 from .diffusers.sd35 import SD35Adapter, SD35Config
 from .diffusers.z_image import ZImageAdapter, ZImageConfig
@@ -22,8 +23,8 @@ def build_generator(
     default_sd_size: int = 512,
     default_zimage_src: str | None = None,
     config_root: str | Path | None = None,
-) -> SD35Adapter | ZImageAdapter:
-    """Instantiate a supported GeneratorAdapter (`z_image_s3dit`, `diffusers_sd35`)."""
+) -> BagelAdapter | SD35Adapter | ZImageAdapter:
+    """Instantiate a supported GeneratorAdapter (`z_image_s3dit`, `diffusers_sd35`, `bagel_mot`)."""
     del config_root  # retained in signature for caller compatibility
     g = cfg["generator"]
     c = cfg.get("corrector", {})
@@ -69,6 +70,26 @@ def build_generator(
             **common,
         )
         return SD35Adapter.from_pretrained(config, device=device, attach_corrector=attach_corrector)
+
+    if adapter_name == "bagel_mot":
+        config = BagelConfig(
+            model_path=g["model_path"],
+            source_path=g.get("source_path"),
+            width=int(g.get("width", 512)),
+            height=int(g.get("height", 512)),
+            num_inference_steps=int(g.get("num_inference_steps", 50)),
+            timestep_shift=float(g.get("timestep_shift", BagelConfig.timestep_shift)),
+            cfg_renorm_type=str(g.get("cfg_renorm_type", BagelConfig.cfg_renorm_type)),
+            cfg_renorm_min=float(g.get("cfg_renorm_min", BagelConfig.cfg_renorm_min)),
+            lora_rank=int(c.get("rank", default_rank)),
+            lora_alpha=float(c["alpha"]) if c.get("alpha") is not None else BagelConfig.lora_alpha,
+            use_rslora=bool(c.get("use_rslora", BagelConfig.use_rslora)),
+            layer_scope=c.get("layer_scope", default_scope),
+            include_ff=bool(c.get("include_ff", BagelConfig.include_ff)),
+            activation_checkpointing=bool(c.get("activation_checkpointing", BagelConfig.activation_checkpointing)),
+            **common,
+        )
+        return BagelAdapter.from_pretrained(config, device=device, attach_corrector=attach_corrector)
 
     raise ValueError(f"Unsupported generator adapter: {adapter_name}")
 

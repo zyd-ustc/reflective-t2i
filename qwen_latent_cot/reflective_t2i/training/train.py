@@ -458,18 +458,16 @@ def train_corrector(
 
     loss_fn = ReflectiveCorrectionLoss(train_cfg.loss)
     null_cond = generator_adapter.encode_prompt(None)
-    if (
-        bool(train_cfg.offload_vae_when_preencoded)
-        and bool(getattr(dataset, "stats", {}).get("preencoded", False))
-        and hasattr(generator_adapter, "vae")
-        and getattr(generator_adapter, "vae", None) is not None
-    ):
-        generator_adapter.vae.to("cpu")
-        dev_str = str(generator_adapter.device)
-        if dev_str.startswith("npu") and hasattr(torch, "npu"):
-            torch.npu.empty_cache()
-        elif dev_str.startswith("cuda") and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+    if bool(train_cfg.offload_vae_when_preencoded) and bool(getattr(dataset, "stats", {}).get("preencoded", False)):
+        if hasattr(generator_adapter, "offload_unused_for_preencoded"):
+            generator_adapter.offload_unused_for_preencoded()
+        elif hasattr(generator_adapter, "vae") and getattr(generator_adapter, "vae", None) is not None:
+            generator_adapter.vae.to("cpu")
+            dev_str = str(generator_adapter.device)
+            if dev_str.startswith("npu") and hasattr(torch, "npu"):
+                torch.npu.empty_cache()
+            elif dev_str.startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     py_rng = random.Random(int(train_cfg.seed) + 100003 * (rank + 1) + start_step * 997)
     t_gen = torch.Generator(device=generator_adapter.device).manual_seed(int(train_cfg.seed) + rank + start_step)

@@ -1,4 +1,4 @@
-"""Unified CLI for reflective_t2i_v1 (Z-Image Base 6B & SD3.5-Large 8B)."""
+"""Unified CLI for reflective_t2i_v1 (Z-Image Base 6B, SD3.5-Large 8B, and BAGEL-7B-MoT)."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from qwen_latent_cot.reflective_t2i.evaluation import (
 )
 from qwen_latent_cot.reflective_t2i.evaluation.benchmark import save_strip
 from qwen_latent_cot.reflective_t2i.generators import build_generator, load_corrector_weights
-from qwen_latent_cot.reflective_t2i.observers import LocalHFObserver, OpenAIVLMObserver
+from qwen_latent_cot.reflective_t2i.observers import BagelSelfObserver, LocalHFObserver, OpenAIVLMObserver
 from qwen_latent_cot.reflective_t2i.training import LossConfig, RolloutConfig
 from qwen_latent_cot.reflective_t2i.training.dataset import (
     PreencodedEditPairDataset,
@@ -52,10 +52,21 @@ def _setup_device(device: str) -> str:
     return device
 
 
-def _build_observer(cfg: dict, *, base_url: str | None = None, device: str = "npu:0", disable_thinking: bool | None = None):
+def _build_observer(
+    cfg: dict,
+    *,
+    base_url: str | None = None,
+    device: str = "npu:0",
+    disable_thinking: bool | None = None,
+    generator_adapter=None,
+):
     ocfg = cfg.get("observer", {})
     eff_no_think = bool(ocfg.get("disable_thinking", True) if disable_thinking is None else disable_thinking)
     backend = ocfg.get("backend", "openai_vlm")
+    if backend == "bagel_self":
+        if generator_adapter is None:
+            raise ValueError("bagel_self observer requires an instantiated BagelAdapter")
+        return BagelSelfObserver(generator_adapter)
     if backend == "openai_vlm":
         if not base_url:
             raise ValueError("--observer-url is required for openai_vlm backend")
@@ -463,7 +474,12 @@ def cmd_infer(args):
 
     observer = None
     if args.arm in ("B_rewrite_resample", "C_reflective"):
-        observer = _build_observer(cfg, base_url=args.observer_url, device=args.observer_device or device)
+        observer = _build_observer(
+            cfg,
+            base_url=args.observer_url,
+            device=args.observer_device or device,
+            generator_adapter=adapter,
+        )
 
     gcfg, rcfg, ccfg = cfg["generator"], cfg["reflection"], cfg["corrector"]
     ocfg = cfg.get("observer", {})

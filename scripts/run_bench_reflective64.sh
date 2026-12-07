@@ -27,6 +27,12 @@ elif [ "${STATEFUL_R2:-}" = "0" ]; then
   R2_STATE_ARGS=(--no-stateful-r2)
 fi
 RUN_KB="${RUN_KEEP_BEST:-1}"
+OBS_BACKEND="$("$U15_PY" -c "import json,sys; print(json.load(open(sys.argv[1])).get('observer',{}).get('backend',''))" "$CFG" 2>/dev/null || echo "")"
+if [ "$OBS_BACKEND" = "bagel_self" ]; then
+  REFLECT_PY="$U15_PY"
+else
+  REFLECT_PY="$SCORE_PY"
+fi
 
 IFS="," read -ra HOSTS <<< "$VC_WORKER_HOSTS"
 
@@ -72,21 +78,21 @@ else
   run_all_64 "prefix" "$U15_PY" "$CODE/scripts/bench_reflective64.py" prefix --config "$CFG" --out "$OUT" ${LA_ARGS[@]+"${LA_ARGS[@]}"}
 
   echo "[$(date '+%F %T')] [64-NPU Bench] Phase 2/8: Compact VLM R1 reflection + VLM timing across 64 NPUs..."
-  run_all_64 "ref_r1" "$SCORE_PY" "$CODE/scripts/bench_reflective64.py" reflect-r1 --config "$CFG" --out "$OUT"
+  run_all_64 "ref_r1" "$REFLECT_PY" "$CODE/scripts/bench_reflective64.py" reflect-r1 --config "$CFG" --out "$OUT"
 fi
 
 echo "[$(date '+%F %T')] [64-NPU Bench] Phase 3/8: Unified LoRA R1 generation across 64 NPUs..."
 run_all_64 "gen_r1" "$U15_PY" "$CODE/scripts/bench_reflective64.py" gen-r1 --config "$CFG" --checkpoint "$CKPT" --out "$OUT" ${REUSE_ARGS[@]+"${REUSE_ARGS[@]}"} ${LA_ARGS[@]+"${LA_ARGS[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 echo "[$(date '+%F %T')] [64-NPU Bench] Phase 4/8: Compact VLM R2 stateful verification across 64 NPUs..."
-run_all_64 "ref_r2" "$SCORE_PY" "$CODE/scripts/bench_reflective64.py" reflect-r2 --config "$CFG" --out "$OUT" ${REUSE_ARGS[@]+"${REUSE_ARGS[@]}"} ${R2_STATE_ARGS[@]+"${R2_STATE_ARGS[@]}"}
+run_all_64 "ref_r2" "$REFLECT_PY" "$CODE/scripts/bench_reflective64.py" reflect-r2 --config "$CFG" --out "$OUT" ${REUSE_ARGS[@]+"${REUSE_ARGS[@]}"} ${R2_STATE_ARGS[@]+"${R2_STATE_ARGS[@]}"}
 
 echo "[$(date '+%F %T')] [64-NPU Bench] Phase 5/8: Unified LoRA R2 generation across 64 NPUs..."
 run_all_64 "gen_r2" "$U15_PY" "$CODE/scripts/bench_reflective64.py" gen-r2 --config "$CFG" --checkpoint "$CKPT" --out "$OUT" ${REUSE_ARGS[@]+"${REUSE_ARGS[@]}"} ${LA_ARGS[@]+"${LA_ARGS[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 if [ "$RUN_KB" != "0" ]; then
   echo "[$(date '+%F %T')] [64-NPU Bench] Phase 6/8: Conservative Pairwise Keep-Best adjudication across 64 NPUs..."
-  run_all_64 "keep_best" "$SCORE_PY" "$CODE/scripts/bench_reflective64.py" keep-best --config "$CFG" --out "$OUT" ${REUSE_ARGS[@]+"${REUSE_ARGS[@]}"}
+  run_all_64 "keep_best" "$REFLECT_PY" "$CODE/scripts/bench_reflective64.py" keep-best --config "$CFG" --out "$OUT" ${REUSE_ARGS[@]+"${REUSE_ARGS[@]}"}
 fi
 
 echo "[$(date '+%F %T')] [64-NPU Bench] Phase 7/8: Single-NPU Peak HBM & synchronized latency calibration..."

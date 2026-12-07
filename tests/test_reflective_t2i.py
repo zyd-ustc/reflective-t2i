@@ -35,8 +35,10 @@ from qwen_latent_cot.reflective_t2i.editors import (
     TokenMaskContext,
     resolve_layer_indices,
 )
+from qwen_latent_cot.reflective_t2i.generators.bagel import BagelAdapter, BagelConfig, sdpa_varlen_func
 from qwen_latent_cot.reflective_t2i.generators.base import GeneratorAdapter
 from qwen_latent_cot.reflective_t2i.generators.diffusers.sd35 import SD35Adapter, SD35Config
+from qwen_latent_cot.reflective_t2i.observers.bagel_self import BagelSelfObserver
 from qwen_latent_cot.reflective_t2i.training import (
     LossConfig,
     PreencodedEditPairDataset,
@@ -869,8 +871,9 @@ def test_3step_preview_stateful_r2_keep_best_and_early_cfg_frac():
 
 def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
     cfg_dir = Path(__file__).resolve().parents[1] / "configs" / "reflective_t2i"
-    # Strictly only z_image.json and sd35.json (no phase2/3/4 subdirs, no sensenova_u15)
+    # Strictly only bagel.json, sd35.json, and z_image.json (no phase2/3/4 subdirs, no sensenova_u15)
     assert sorted(p.relative_to(cfg_dir).as_posix() for p in cfg_dir.rglob("*.json")) == [
+        "bagel.json",
         "sd35.json",
         "z_image.json",
     ]
@@ -896,7 +899,11 @@ def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
         "rewind_non_move_prob",
         "loss_mode",
     }
-    for fname, adapter_name in (("z_image.json", "z_image_s3dit"), ("sd35.json", "diffusers_sd35")):
+    for fname, adapter_name in (
+        ("z_image.json", "z_image_s3dit"),
+        ("sd35.json", "diffusers_sd35"),
+        ("bagel.json", "bagel_mot"),
+    ):
         cfg = json.loads((cfg_dir / fname).read_text(encoding="utf-8"))
         all_keys = set(cfg["reflection"]) | set(cfg["corrector"]) | set(cfg["training"])
         assert not (all_keys & forbidden_keys), f"Dead keys in {fname}: {all_keys & forbidden_keys}"
@@ -1210,3 +1217,326 @@ def test_step_axis_probe_and_grid_mapping(tmp_path):
     for cand in rep["candidates"].values():
         assert cand["vlm_fail_recall_pct"] == pytest.approx(100.0)
         assert cand["vlm_pass_fp_pct"] == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
+# 8. BAGEL-7B-MoT Adapter, Bottom-Right Causal SDPA Shim & Self-Observer
+# ---------------------------------------------------------------------------
+
+
+def test_sdpa_varlen_bottom_right_causal_alignment_and_gqa():
+    torch.manual_seed(42)
+    h_q, h_kv, dim = 4, 2, 8
+
+    def _ref_attn(q, k, v, causal: bool):
+        k_rep = k.repeat_interleave(h_q // h_kv, dim=1)
+        v_rep = v.repeat_interleave(h_q // h_kv, dim=1)
+        # (L_q, H, D) -> (H, L_q, D)
+        scores = torch.einsum("qhd,khd->hqk", q, k_rep) / (dim ** 0.5)
+        lq, lk = q.shape[0], k.shape[0]
+        if causal:
+            mask = torch.ones((lq, lk), dtype=torch.bool).tril(diagonal=lk - lq)
+            scores = scores.masked_fill(~mask.unsqueeze(0), float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        return torch.einsum("hqk,khd->qhd", probs, v_rep)
+
+    # 1. Variable-length KV-cache bottom-right causal (L_q < L_k for both items, plus L_q=1 decode)
+    q_list = [torch.randn(3, h_q, dim), torch.randn(1, h_q, dim)]
+    k_list = [torch.randn(7, h_kv, dim), torch.randn(5, h_kv, dim)]
+    v_list = [torch.randn(7, h_kv, dim), torch.randn(5, h_kv, dim)]
+    q_cat = torch.cat(q_list, dim=0)
+    k_cat = torch.cat(k_list, dim=0)
+    v_cat = torch.cat(v_list, dim=0)
+    cu_q = torch.tensor([0, 3, 4], dtype=torch.int32)
+    cu_k = torch.tensor([0, 7, 12], dtype=torch.int32)
+
+    out_causal = sdpa_varlen_func(q_cat, k_cat, v_cat, cu_q, cu_k, 3, 7, causal=True)
+    ref_causal = torch.cat([_ref_attn(q_list[i], k_list[i], v_list[i], causal=True) for i in range(2)], dim=0)
+    assert torch.allclose(out_causal, ref_causal, atol=1e-5)
+
+    # 2. Equal-length batched bidirectional path (e.g. ViT / VAE image blocks)
+    qb = torch.randn(8, h_q, dim)
+    kb = torch.randn(12, h_kv, dim)
+    vb = torch.randn(12, h_kv, dim)
+    cu_qb = torch.tensor([0, 4, 8], dtype=torch.int32)
+    cu_kb = torch.tensor([0, 6, 12], dtype=torch.int32)
+    out_bi = sdpa_varlen_func(qb, kb, vb, cu_qb, cu_kb, 4, 6, causal=False)
+    ref_bi = torch.cat(
+        [_ref_attn(qb[0:4], kb[0:6], vb[0:6], causal=False), _ref_attn(qb[4:8], kb[6:12], vb[6:12], causal=False)],
+        dim=0,
+    )
+    assert torch.allclose(out_bi, ref_bi, atol=1e-5)
+
+
+def test_bagel_adapter_mot_isolation_renorm_batched_tau_checkpointing_and_self_observer():
+    torch.manual_seed(13)
+
+    class _DummyRMSNorm(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return self.weight * out.to(x.dtype)
+
+    class _DummyMLP(nn.Module):
+        def __init__(self, dim: int, inter: int):
+            super().__init__()
+            self.gate_proj = nn.Linear(dim, inter, bias=False)
+            self.up_proj = nn.Linear(dim, inter, bias=False)
+            self.down_proj = nn.Linear(inter, dim, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down_proj(torch.nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class _DummyMoTAttn(nn.Module):
+        def __init__(self, dim: int, heads: int = 4, kv_heads: int = 2):
+            super().__init__()
+            self.num_heads = heads
+            self.num_key_value_heads = kv_heads
+            self.head_dim = dim // heads
+            kv_dim = kv_heads * self.head_dim
+            self.q_proj = nn.Linear(dim, dim)
+            self.k_proj = nn.Linear(dim, kv_dim)
+            self.v_proj = nn.Linear(dim, kv_dim)
+            self.o_proj = nn.Linear(dim, dim, bias=False)
+            self.q_norm = _DummyRMSNorm(self.head_dim)
+            self.k_norm = _DummyRMSNorm(self.head_dim)
+            self.q_proj_moe_gen = nn.Linear(dim, dim)
+            self.k_proj_moe_gen = nn.Linear(dim, kv_dim)
+            self.v_proj_moe_gen = nn.Linear(dim, kv_dim)
+            self.o_proj_moe_gen = nn.Linear(dim, dim, bias=False)
+            self.q_norm_moe_gen = _DummyRMSNorm(self.head_dim)
+            self.k_norm_moe_gen = _DummyRMSNorm(self.head_dim)
+
+    class _DummyMoTLayer(nn.Module):
+        def __init__(self, dim: int, inter: int):
+            super().__init__()
+            self.self_attn = _DummyMoTAttn(dim)
+            self.mlp = _DummyMLP(dim, inter)
+            self.mlp_moe_gen = _DummyMLP(dim, inter)
+            self.input_layernorm = _DummyRMSNorm(dim)
+            self.input_layernorm_moe_gen = _DummyRMSNorm(dim)
+            self.post_attention_layernorm = _DummyRMSNorm(dim)
+            self.post_attention_layernorm_moe_gen = _DummyRMSNorm(dim)
+
+    class _DummyRoPE(nn.Module):
+        def __init__(self, head_dim: int):
+            super().__init__()
+            self.head_dim = head_dim
+
+        def forward(self, x: torch.Tensor, pos_ids: torch.Tensor):
+            b, l = pos_ids.shape
+            angles = pos_ids.float().unsqueeze(-1) * 0.01
+            cos = torch.cos(angles).expand(b, l, self.head_dim).to(dtype=x.dtype, device=x.device)
+            sin = torch.sin(angles).expand(b, l, self.head_dim).to(dtype=x.dtype, device=x.device)
+            return cos, sin
+
+    class _DummyNaiveCache:
+        def __init__(self, n_layers: int):
+            self.key_cache = {k: None for k in range(n_layers)}
+            self.value_cache = {k: None for k in range(n_layers)}
+
+    class _DummyBagelModel(nn.Module):
+        def __init__(self, dim: int = 16, inter: int = 32, n_layers: int = 6, z_ch: int = 4, ps: int = 2):
+            super().__init__()
+            self.latent_patch_size = ps
+            self.latent_channel = z_ch
+            self.latent_downsample = 8 * ps
+            self.max_latent_size = 8
+            self.config = SimpleNamespace(
+                llm_config=SimpleNamespace(num_hidden_layers=n_layers, hidden_size=dim),
+                vae_config=SimpleNamespace(downsample=8, z_channels=z_ch),
+            )
+            inner = nn.Module()
+            inner.embed_tokens = nn.Embedding(64, dim)
+            inner.layers = nn.ModuleList([_DummyMoTLayer(dim, inter) for _ in range(n_layers)])
+            inner.norm = _DummyRMSNorm(dim)
+            inner.norm_moe_gen = _DummyRMSNorm(dim)
+            inner.rotary_emb = _DummyRoPE(dim // 4)
+            lm = nn.Module()
+            lm.model = inner
+            self.language_model = lm
+            self.vit_model = nn.Linear(4, 4)
+            self.vae2llm = nn.Linear(ps * ps * z_ch, dim)
+            self.llm2vae = nn.Linear(dim, ps * ps * z_ch)
+            class _DummyTE(nn.Module):
+                def __init__(self, d: int):
+                    super().__init__()
+                    self.net = nn.Sequential(nn.Linear(1, d), nn.SiLU(), nn.Linear(d, d))
+
+                def forward(self, t: torch.Tensor) -> torch.Tensor:
+                    return self.net(t.unsqueeze(-1))
+
+            self.time_embedder = _DummyTE(dim)
+            self.latent_pos_embed = nn.Embedding(64, dim)
+            self._chat_log: list[str] = []
+
+        def get_flattened_position_ids(self, h, w, ds, max_num_patches_per_side):
+            nh, nw = h // ds, w // ds
+            ch_idx = torch.arange(nh)
+            cw_idx = torch.arange(nw)
+            return (ch_idx[:, None] * max_num_patches_per_side + cw_idx).flatten()
+
+        def prepare_prompts(self, curr_kvlens, curr_rope, prompts, tokenizer, new_token_ids):
+            lens = [len(tokenizer.encode(p)) + 2 for p in prompts]
+            newlens = [c + l for c, l in zip(curr_kvlens, lens)]
+            new_rope = [r + l for r, l in zip(curr_rope, lens)]
+            return {"prompts": prompts, "lens": lens}, newlens, new_rope
+
+        def forward_cache_update_text(self, cache, prompts, lens):
+            self._chat_log.extend(prompts)
+            total = sum(lens)
+            n_layers = self.config.llm_config.num_hidden_layers
+            for l in range(n_layers):
+                prev = cache.key_cache[l]
+                add_k = torch.randn(total, 2, 4)
+                add_v = torch.randn(total, 2, 4)
+                cache.key_cache[l] = add_k if prev is None else torch.cat([prev, add_k], dim=0)
+                cache.value_cache[l] = add_v if prev is None else torch.cat([prev, add_v], dim=0)
+            return cache
+
+        def prepare_vit_images(self, curr_kvlens, curr_rope, images, transforms, new_token_ids):
+            return {"n_imgs": len(images)}, [c + 4 for c in curr_kvlens], [r + 1 for r in curr_rope]
+
+        def forward_cache_update_vit(self, cache, n_imgs):
+            self._chat_log.append(f"<vit:{n_imgs}>")
+            return cache
+
+        def prepare_start_tokens(self, kv_lens, ropes, new_token_ids):
+            return {"start_tok": torch.tensor([new_token_ids["bos_token_id"]])}
+
+        def generate_text(self, past_key_values, max_length, do_sample, temperature, end_token_id, start_tok):
+            if any("Image A:" in s for s in self._chat_log):
+                return torch.tensor([[1], [3], [2]])  # maps to pairwise winner JSON
+            return torch.tensor([[1], [4], [2]])  # maps to compact audit JSON
+
+    class _DummyTok:
+        def encode(self, s: str):
+            return [10 + (ord(c) % 20) for c in s[:6]] or [10]
+
+        def decode(self, ids):
+            if 3 in ids:
+                return '<|im_start|>{"winner":"B","reason":"better count"}<|im_end|>'
+            return '<|im_start|>{"counts":{"apple":1},"issue":"missing apple","match":false,"action":"add","instruction":"Add one red apple on the right","rewrite":"Two red apples","conf":0.95}<|im_end|>'
+
+    class _DummyVAE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.reg = SimpleNamespace(sample=True)
+            self.w = nn.Parameter(torch.ones(1))
+
+        def encode(self, x: torch.Tensor) -> torch.Tensor:
+            return x[:, :1].repeat(1, 4, 1, 1)[:, :, :4, :4]
+
+        def decode(self, z: torch.Tensor) -> torch.Tensor:
+            return z[:, :3].repeat(1, 1, 8, 8)
+
+    dummy_model = _DummyBagelModel()
+
+    def _apply_rope(q, k, cos, sin, unsqueeze_dim=2):
+        c = cos.unsqueeze(unsqueeze_dim)
+        s = sin.unsqueeze(unsqueeze_dim)
+        return q * c + q * s, k * c + k * s
+
+    mods = {
+        "NaiveCache": _DummyNaiveCache,
+        "apply_rotary_pos_emb": _apply_rope,
+        "pil_img2rgb": lambda im: im.convert("RGB"),
+    }
+    adapter = BagelAdapter(
+        model=dummy_model,
+        vae=_DummyVAE(),
+        tokenizer=_DummyTok(),
+        new_token_ids={"bos_token_id": 1, "eos_token_id": 2, "start_of_image": 5, "end_of_image": 6},
+        config=BagelConfig(
+            width=32,
+            height=32,
+            num_inference_steps=50,
+            timestep_shift=3.0,
+            cfg_renorm_type="global",
+            cfg_renorm_min=0.0,
+            dtype="float32",
+            lora_rank=4,
+            lora_alpha=8.0,
+            use_rslora=True,
+            layer_scope="no_tail2",
+            include_ff=True,
+            activation_checkpointing=True,
+        ),
+        bagel_mods=mods,
+        attach_corrector=True,
+    )
+    adapter.vit_transform = lambda im: im
+
+    # 1. Deterministic VAE reg.sample=False and physical MoT isolation (4 active layers * 7 GEN linears = 28)
+    assert adapter.vae.reg.sample is False
+    wrapped = adapter.corrector.wrapped
+    assert len(wrapped) == 28
+    assert all("_moe_gen" in k for k in wrapped)
+    assert all(not k.startswith(("layers.4.", "layers.5.")) for k in wrapped)
+
+    # 2. Progress grid check (50 nodes, p in [0, 1], window [0.06, 0.16] spans ~10 native intervals)
+    grid = adapter.progress_grid()
+    assert len(grid) == 50
+    assert grid[0] == pytest.approx(0.0) and grid[-1] == pytest.approx(1.0)
+    assert all(grid[i] < grid[i + 1] for i in range(len(grid) - 1))
+    win_nodes = [p for p in grid if 0.06 < p < 0.16]
+    assert len(win_nodes) >= 8
+
+    # 3. 0-length unconditional cache & zero-init parity
+    null_c = adapter.encode_prompt(None)
+    assert null_c.payload[0].kv_len == 0 and null_c.payload[0].rope_pos == 0
+    pos_c = adapter.encode_prompt("Two red apples")
+    assert pos_c.payload[0].kv_len > 0
+
+    z1 = adapter.sample_initial_noise(seed=5, batch_size=1)
+    with torch.no_grad():
+        v_base = adapter.predict_v_clean(z1, 0.10, pos_c, use_corrector=False)
+        v_zero = adapter.predict_v_clean(z1, 0.10, pos_c, use_corrector=True)
+    assert torch.allclose(v_base, v_zero, atol=1e-6)
+
+    # 4. Native global CFG-renorm bounds ||v_cfg|| <= ||v_pos||
+    with torch.no_grad():
+        v_pos = adapter.predict_v_clean(z1, 0.10, pos_c, use_corrector=False)
+        _, v_guided = adapter._native_guided_clean_and_v(z1, 0.10, pos_c, null_c, cfg_scale=4.0, cfg_interval=(0.0, 0.60))
+    assert float(v_guided.norm().item()) <= float(v_pos.norm().item()) + 1e-4
+
+    # 5. Batched B=2 per-sample tau_i + mixed dropout + activation checkpointing backward (no inplace error!)
+    batch_c = adapter.encode_prompts_batch(["Prompt A", "Prompt B"])
+    mixed_c = adapter.select_condition_bundle(batch_c, null_c, [False, True])
+    assert mixed_c.payload[0].kv_len > 0 and mixed_c.payload[1].kv_len == 0
+    z2 = adapter.sample_initial_noise(seed=9, batch_size=2)
+    tau2 = torch.tensor([0.07, 0.14], dtype=torch.float32)
+    v_out = adapter.predict_v_clean(z2, tau2, mixed_c, use_corrector=True)
+    assert v_out.shape == z2.shape
+    v_out.square().mean().backward()
+    b_grads = [
+        float(p.grad.abs().max().item())
+        for name, p in adapter.corrector.trainable_parameters().items()
+        if ".lora_b." in name
+    ]
+    assert all(g > 0.0 for g in b_grads), "All GEN-LoRA B matrices should receive non-zero gradients"
+    # Verify frozen UND weights have zero/None gradients
+    for layer in dummy_model.language_model.model.layers:
+        assert layer.self_attn.q_proj.weight.grad is None
+        assert layer.mlp.gate_proj.weight.grad is None
+
+    # 6. BagelSelfObserver single-image audit and two-image Keep-Best (official Bagel.chat() turn order)
+    self_obs = BagelSelfObserver(adapter)
+    policy = ReflectionPolicy(ReflectionPolicyConfig(confidence_threshold=0.75, compact_schema=True))
+    dummy_model._chat_log.clear()
+    dec = policy.reflect(self_obs, Image.new("RGB", (32, 32)), "Two red apples")
+    assert dec.outcome == "edit" and dec.action == "add"
+    # Official Bagel.chat() prefills image first, then folds system_prompt into the single post-image text turn
+    assert len(dummy_model._chat_log) == 2
+    assert dummy_model._chat_log[0] == "<vit:1>"
+    assert "strict visual auditor" in dummy_model._chat_log[1]
+    assert "Two red apples" in dummy_model._chat_log[1]
+    dummy_model._chat_log.clear()
+    judge = policy.choose_better(self_obs, Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32)), "Two red apples")
+    assert judge.winner == "B" and judge.rolled_back is False
+    assert any("Image A:" in s for s in dummy_model._chat_log)
+    assert any("Image B:" in s for s in dummy_model._chat_log)

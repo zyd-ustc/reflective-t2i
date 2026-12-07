@@ -458,6 +458,8 @@ def train_corrector(
 
     loss_fn = ReflectiveCorrectionLoss(train_cfg.loss)
     null_cond = generator_adapter.encode_prompt(None)
+    if hasattr(generator_adapter, "offload_unused_for_training"):
+        generator_adapter.offload_unused_for_training()
     if bool(train_cfg.offload_vae_when_preencoded) and bool(getattr(dataset, "stats", {}).get("preencoded", False)):
         if hasattr(generator_adapter, "offload_unused_for_preencoded"):
             generator_adapter.offload_unused_for_preencoded()

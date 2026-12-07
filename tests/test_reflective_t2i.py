@@ -871,10 +871,11 @@ def test_3step_preview_stateful_r2_keep_best_and_early_cfg_frac():
 
 def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
     cfg_dir = Path(__file__).resolve().parents[1] / "configs" / "reflective_t2i"
-    # Strictly only bagel.json, sd35.json, and z_image.json (no phase2/3/4 subdirs, no sensenova_u15)
+    # Strictly only bagel.json, sd35.json, sensenova_u15.json, and z_image.json
     assert sorted(p.relative_to(cfg_dir).as_posix() for p in cfg_dir.rglob("*.json")) == [
         "bagel.json",
         "sd35.json",
+        "sensenova_u15.json",
         "z_image.json",
     ]
     forbidden_keys = {
@@ -903,6 +904,7 @@ def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
         ("z_image.json", "z_image_s3dit"),
         ("sd35.json", "diffusers_sd35"),
         ("bagel.json", "bagel_mot"),
+        ("sensenova_u15.json", "sensenova_u15"),
     ):
         cfg = json.loads((cfg_dir / fname).read_text(encoding="utf-8"))
         all_keys = set(cfg["reflection"]) | set(cfg["corrector"]) | set(cfg["training"])
@@ -1540,3 +1542,333 @@ def test_bagel_adapter_mot_isolation_renorm_batched_tau_checkpointing_and_self_o
     assert judge.winner == "B" and judge.rolled_back is False
     assert any("Image A:" in s for s in dummy_model._chat_log)
     assert any("Image B:" in s for s in dummy_model._chat_log)
+
+
+def test_u15_adapter_mot_isolation_batched_per_sample_tau_checkpointing_and_self_observer():
+    """Verify refactored v4.1 U15Adapter (pixel-space MoT, per-sample tau_i, checkpointing) & U15SelfObserver."""
+    from types import SimpleNamespace
+
+    from qwen_latent_cot.reflective_t2i.generators.u15 import U15Adapter, U15Config, _npu_safe_create_block_causal_mask
+    from qwen_latent_cot.reflective_t2i.observers.u15_self import U15SelfObserver
+
+    torch.manual_seed(29)
+
+    # 0. Device-safe block causal mask check
+    idx_vec = torch.tensor([0, 1, 2, 3, 3, 3], dtype=torch.long)
+    bcm = _npu_safe_create_block_causal_mask(idx_vec)
+    assert bcm.shape == (1, 1, 6, 6)
+    assert float(bcm[0, 0, 3, 5].item()) == 0.0  # bidirectional within same image block (idx==3)
+    assert float(bcm[0, 0, 0, 3].item()) == float("-inf")  # text token 0 cannot attend to future block
+
+    class _DummyRMSNorm(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            return self.weight * (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(x.dtype)
+
+    class _DummyMLP(nn.Module):
+        def __init__(self, dim: int, inter: int):
+            super().__init__()
+            self.gate_proj = nn.Linear(dim, inter, bias=False)
+            self.up_proj = nn.Linear(dim, inter, bias=False)
+            self.down_proj = nn.Linear(inter, dim, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down_proj(torch.nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class _DummyRoPE(nn.Module):
+        def __init__(self, rot_dim: int):
+            super().__init__()
+            self.rot_dim = rot_dim
+
+        def forward(self, x: torch.Tensor, pos_ids: torch.Tensor):
+            bsz, slen = pos_ids.shape
+            ang = pos_ids.float().unsqueeze(-1) * torch.linspace(0.1, 1.0, self.rot_dim, device=x.device)
+            return ang.cos().to(x.dtype), ang.sin().to(x.dtype)
+
+    class _DummyQwen3MoTAttn(nn.Module):
+        def __init__(self, dim: int = 16, n_heads: int = 2, n_kv: int = 1):
+            super().__init__()
+            self.head_dim = dim // n_heads  # 8 -> t=4, h=2, w=2
+            self.num_key_value_groups = n_heads // n_kv
+            self.scaling = self.head_dim ** -0.5
+            # UND expert (frozen)
+            self.q_proj = nn.Linear(dim, n_heads * self.head_dim, bias=False)
+            self.k_proj = nn.Linear(dim, n_kv * self.head_dim, bias=False)
+            self.v_proj = nn.Linear(dim, n_kv * self.head_dim, bias=False)
+            self.o_proj = nn.Linear(n_heads * self.head_dim, dim, bias=False)
+            self.q_norm = _DummyRMSNorm(self.head_dim // 2)
+            self.q_norm_hw = _DummyRMSNorm(self.head_dim // 2)
+            self.k_norm = _DummyRMSNorm(self.head_dim // 2)
+            self.k_norm_hw = _DummyRMSNorm(self.head_dim // 2)
+            # GEN expert (LoRA targets)
+            self.q_proj_mot_gen = nn.Linear(dim, n_heads * self.head_dim, bias=False)
+            self.k_proj_mot_gen = nn.Linear(dim, n_kv * self.head_dim, bias=False)
+            self.v_proj_mot_gen = nn.Linear(dim, n_kv * self.head_dim, bias=False)
+            self.o_proj_mot_gen = nn.Linear(n_heads * self.head_dim, dim, bias=False)
+            self.q_norm_mot_gen = _DummyRMSNorm(self.head_dim // 2)
+            self.q_norm_hw_mot_gen = _DummyRMSNorm(self.head_dim // 2)
+            self.k_norm_mot_gen = _DummyRMSNorm(self.head_dim // 2)
+            self.k_norm_hw_mot_gen = _DummyRMSNorm(self.head_dim // 2)
+            self.rotary_emb = _DummyRoPE(self.head_dim // 2)
+            self.rotary_emb_hw = _DummyRoPE(self.head_dim // 4)
+
+    class _DummyQwen3MoTLayer(nn.Module):
+        def __init__(self, dim: int = 16, inter: int = 32):
+            super().__init__()
+            self.self_attn = _DummyQwen3MoTAttn(dim=dim)
+            self.mlp = _DummyMLP(dim, inter)
+            self.mlp_mot_gen = _DummyMLP(dim, inter)
+            self.input_layernorm = _DummyRMSNorm(dim)
+            self.input_layernorm_mot_gen = _DummyRMSNorm(dim)
+            self.post_attention_layernorm = _DummyRMSNorm(dim)
+            self.post_attention_layernorm_mot_gen = _DummyRMSNorm(dim)
+
+    class _DummyTE(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.net = nn.Sequential(nn.Linear(1, dim), nn.SiLU(), nn.Linear(dim, dim))
+
+        def forward(self, t: torch.Tensor) -> torch.Tensor:
+            return self.net(t.float().unsqueeze(-1))
+
+    class _DummyPixelHead(nn.Module):
+        def __init__(self, dim: int, super_patch: int):
+            super().__init__()
+            self.conv = nn.Conv2d(dim, 3 * super_patch * super_patch, kernel_size=1)
+            self.ps = nn.PixelShuffle(super_patch)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.ps(self.conv(x))
+
+    class _DummyU15Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            dim = 16
+            self.patch_size = 4
+            self.downsample_ratio = 0.5  # super_patch = 8
+            self.template = "neo1_0"
+            self.noise_scale = 1.0
+            self.noise_scale_mode = "resolution"
+            self.noise_scale_base_image_seq_len = 4  # at 32x32 -> 4x4=16 tokens -> sqrt(16/4) = 2.0!
+            self.noise_scale_max_value = 16.0
+            self.add_noise_scale_embedding = True
+            self.use_pixel_head = True
+            self.use_deep_fm_head = False
+            self.config = SimpleNamespace(t_eps=0.05)
+
+            inner = nn.Module()
+            inner.embed_tokens = nn.Embedding(128, dim)
+            inner.layers = nn.ModuleList([_DummyQwen3MoTLayer(dim=dim, inter=32) for _ in range(4)])
+            inner.norm = _DummyRMSNorm(dim)
+            inner.norm_mot_gen = _DummyRMSNorm(dim)
+            lm = nn.Module()
+            lm.model = inner
+            lm.lm_head = nn.Linear(dim, 128, bias=False)
+            self.language_model = lm
+            self.vision_model = nn.Linear(3 * 16, dim)
+
+            vgen = nn.Module()
+            vgen.embeddings = nn.Module()
+            vgen.embeddings.patch_embedding = nn.Linear(3 * 16, dim)
+            self.fm_modules = nn.ModuleDict(
+                {
+                    "vision_model_mot_gen": vgen,
+                    "timestep_embedder": _DummyTE(dim),
+                    "noise_scale_embedder": _DummyTE(dim),
+                    "fm_head": _DummyPixelHead(dim, super_patch=8),
+                }
+            )
+            self._chat_queries: list[str] = []
+
+        def _apply_time_schedule(self, t: torch.Tensor, image_seq_len: int, timestep_shift: float) -> torch.Tensor:
+            del image_seq_len
+            sigma = 1.0 - t
+            sigma = timestep_shift * sigma / (1.0 + (timestep_shift - 1.0) * sigma)
+            return 1.0 - sigma
+
+        def patchify(self, images: torch.Tensor, patch_size: int, channel_first: bool = False) -> torch.Tensor:
+            b, c, h, w = images.shape
+            gh, gw = h // patch_size, w // patch_size
+            x = images.reshape(b, c, gh, patch_size, gw, patch_size)
+            x = x.permute(0, 2, 4, 1, 3, 5) if channel_first else x.permute(0, 2, 4, 3, 5, 1)
+            return x.contiguous().reshape(b, gh * gw, c * patch_size * patch_size)
+
+        def extract_feature(self, flat_pixels: torch.Tensor, gen_model: bool = False, grid_hw=None) -> torch.Tensor:
+            bsz = int(grid_hw.shape[0])
+            gh, gw = int(grid_hw[0, 0].item()), int(grid_hw[0, 1].item())
+            emb = self.fm_modules["vision_model_mot_gen"].embeddings.patch_embedding(flat_pixels)
+            emb = emb.reshape(bsz, gh, gw, -1).reshape(bsz, gh // 2, 2, gw // 2, 2, -1).mean(dim=(2, 4))
+            return emb.reshape(bsz * (gh // 2) * (gw // 2), -1)
+
+        def _build_t2i_query(self, prompt_text: str, system_message: str | None = None, append_text: str | None = None) -> str:
+            return f"SYS:{system_message or ''}|U:{prompt_text}|A:{append_text or ''}"
+
+        def _build_t2i_text_inputs(self, tokenizer, query: str):
+            toks = tokenizer.encode(query)
+            ids = torch.tensor([toks], dtype=torch.long)
+            t_idx = torch.arange(len(toks), dtype=torch.long)
+            indexes = torch.stack([t_idx, torch.zeros_like(t_idx), torch.zeros_like(t_idx)], dim=0)
+            return ids, indexes, {"full_attention": None}
+
+        def _build_t2i_image_indexes(self, token_h: int, token_w: int, text_len: int, device):
+            n = token_h * token_w
+            t_img = torch.full((n,), text_len, dtype=torch.long, device=device)
+            idx = torch.arange(n, dtype=torch.long, device=device)
+            return torch.stack([t_img, idx // token_w, idx % token_w], dim=0)
+
+        def _t2i_prefix_forward(self, input_ids, indexes, attention_mask):
+            del indexes, attention_mask
+            slen = int(input_ids.shape[1])
+            layers = [
+                SimpleNamespace(keys=torch.randn(1, 1, slen, 8), values=torch.randn(1, 1, slen, 8))
+                for _ in range(4)
+            ]
+            return SimpleNamespace(layers=layers), torch.zeros(1, slen, 16)
+
+        def generate(self, pixel_values=None, input_ids=None, grid_hw=None, attention_mask=None, **kw):
+            del pixel_values, grid_hw, attention_mask, kw
+            q_str = self._last_tok_query
+            self._chat_queries.append(q_str)
+            if "Image A:" in q_str and "Image B:" in q_str:
+                return torch.tensor([[3]])
+            return torch.tensor([[4]])
+
+    class _DummyConv:
+        def __init__(self):
+            self.system_message = ""
+            self.roles = ("<|im_start|>user\n", "<|im_start|>assistant\n")
+            self.sep = "<|im_end|>\n"
+            self.messages: list[tuple[str, str | None]] = []
+
+        def append_message(self, role: str, msg: str | None) -> None:
+            self.messages.append((role, msg))
+
+        def get_prompt(self) -> str:
+            out = f"<|im_start|>system\n{self.system_message}{self.sep}" if self.system_message else ""
+            for r, m in self.messages:
+                out += f"{r}{m}{self.sep}" if m is not None else r
+            return out
+
+    dummy_model = _DummyU15Model()
+
+    class _DummyTok:
+        def encode(self, s: str) -> list[int]:
+            return [10 + (ord(c) % 20) for c in s[: max(4, min(24, len(s)))]]
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return {"<img>": 100, "</img>": 101, "<IMG_CONTEXT>": 102, "<|im_end|>": 103}.get(tok, 104)
+
+        def __call__(self, query: str, return_tensors: str = "pt"):
+            del return_tensors
+            dummy_model._last_tok_query = query
+            ids = torch.tensor([self.encode(query)], dtype=torch.long)
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+        def batch_decode(self, ids: torch.Tensor, skip_special_tokens: bool = True) -> list[str]:
+            del skip_special_tokens
+            if int(ids[0, 0].item()) == 3:
+                return ['{"winner":"B","reason":"exact apple count"}']
+            return ['{"counts":{"apple":1},"issue":"only 1 apple","match":false,"action":"add","instruction":"Add one red apple on the right","rewrite":"Two red apples","conf":0.92}']
+
+    def _apply_rope(q, k, cos, sin, unsqueeze_dim=1):
+        c = cos.unsqueeze(unsqueeze_dim)
+        s = sin.unsqueeze(unsqueeze_dim)
+        return q * c + q * s, k * c + k * s
+
+    def _dummy_load_img(im, patch_size=4, downsample_ratio=0.5, **_kw):
+        del im, downsample_ratio
+        return torch.zeros(64, 3 * patch_size * patch_size), torch.tensor([[8, 8]], dtype=torch.long)
+
+    mods = {
+        "SYSTEM_MESSAGE_FOR_GEN": "You are a helpful image generator.",
+        "apply_rotary_pos_emb": _apply_rope,
+        "get_conv_template": lambda _name: _DummyConv(),
+        "load_image_native": _dummy_load_img,
+    }
+    adapter = U15Adapter(
+        model=dummy_model,
+        tokenizer=_DummyTok(),
+        config=U15Config(
+            width=32,
+            height=32,
+            num_inference_steps=50,
+            timestep_shift=3.0,
+            dtype="float32",
+            lora_rank=4,
+            lora_alpha=8.0,
+            use_rslora=True,
+            layer_scope="no_tail2",
+            include_ff=True,
+            activation_checkpointing=True,
+        ),
+        u15_mods=mods,
+        attach_corrector=True,
+    )
+
+    # 1. Exact pixel-space geometry (noise_scale=2.0, clean_x) and 50-step shifted grid
+    assert adapter.geometry.prediction_type == "clean_x"
+    assert adapter.geometry.noise_scale == pytest.approx(2.0)
+    grid = adapter.progress_grid()
+    assert len(grid) == 51 and grid[0] == pytest.approx(0.0) and grid[-1] == pytest.approx(1.0)
+    assert sum(1 for p in grid if 0.06 <= p <= 0.16) >= 8
+
+    # 2. MoT GEN-only no_tail2 isolation: 2 active layers * 7 linears = 14 wrapped; UND + layers.2..3 frozen
+    assert adapter.corrector is not None
+    assert adapter.corrector.telemetry["num_wrapped_linears"] == 14
+    for name in adapter.corrector.wrapped:
+        assert name.startswith(("layers.0.", "layers.1.")), f"Unexpected layer wrapped: {name}"
+        assert "_mot_gen" in name, f"UND linear accidentally wrapped: {name}"
+
+    # 3. Zero-init identity
+    pos_c = adapter.encode_prompt("Two red apples on a wooden table")
+    null_c = adapter.encode_prompt(None)
+    z1 = adapter.sample_initial_noise(seed=7, batch_size=1)
+    assert z1.shape == (1, 3, 32, 32)
+    with torch.no_grad():
+        x_base = adapter.predict_clean(z1, 0.10, pos_c, use_corrector=False)
+        x_zero = adapter.predict_clean(z1, 0.10, pos_c, use_corrector=True)
+    assert torch.allclose(x_base, x_zero, atol=1e-6)
+
+    # 4. Per-sample tau_i produces genuinely distinct outputs (guards against legacy scalar-mean tau bug!)
+    z_dup = torch.cat([z1, z1], dim=0)
+    with torch.no_grad():
+        x_diff_tau = adapter.predict_clean(
+            z_dup, torch.tensor([0.07, 0.15], dtype=torch.float32), pos_c, use_corrector=False
+        )
+    assert float((x_diff_tau[0] - x_diff_tau[1]).abs().max().item()) > 1e-4
+
+    # 5. Batched B=2 mixed-length + mixed-dropout + activation checkpointing backward + UND gradient isolation
+    batch_c = adapter.encode_prompts_batch(["Short prompt", "A much longer edit prompt for testing variable KV"])
+    mixed_c = adapter.select_condition_bundle(batch_c, null_c, [False, True])
+    assert mixed_c.payload[0].kv_len != mixed_c.payload[1].kv_len
+    z2 = adapter.sample_initial_noise(seed=11, batch_size=2)
+    v_out = adapter.predict_v_clean(z2, torch.tensor([0.08, 0.14], dtype=torch.float32), mixed_c, use_corrector=True)
+    assert v_out.shape == z2.shape
+    v_out.square().mean().backward()
+    b_grads = [
+        float(p.grad.abs().max().item())
+        for name, p in adapter.corrector.trainable_parameters().items()
+        if ".lora_b." in name
+    ]
+    assert len(b_grads) == 14 and all(g > 0.0 for g in b_grads)
+    for layer in dummy_model.language_model.model.layers:
+        assert layer.self_attn.q_proj.weight.grad is None
+        assert layer.mlp.gate_proj.weight.grad is None
+
+    # 6. Training offload / Self-Observer restore & U15SelfObserver single-image + two-image Keep-Best
+    adapter.offload_unused_for_training()
+    self_obs = U15SelfObserver(adapter, disable_thinking=True)
+    policy = ReflectionPolicy(ReflectionPolicyConfig(confidence_threshold=0.75, compact_schema=True))
+    dummy_model._chat_queries.clear()
+    dec = policy.reflect(self_obs, Image.new("RGB", (32, 32)), "Two red apples")
+    assert dec.outcome == "edit" and dec.action == "add"
+    assert "<think>\n\n</think>\n\n" in dummy_model._chat_queries[-1]
+    assert "<IMG_CONTEXT>" in dummy_model._chat_queries[-1]
+
+    judge = policy.choose_better(self_obs, Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32)), "Two red apples")
+    assert judge.winner == "B" and judge.rolled_back is False
+    assert "Image A:" in dummy_model._chat_queries[-1] and "Image B:" in dummy_model._chat_queries[-1]

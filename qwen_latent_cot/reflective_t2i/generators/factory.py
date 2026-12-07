@@ -1,4 +1,4 @@
-"""Unified GeneratorAdapter factory & checkpoint loader for Z-Image, SD3.5, and BAGEL-7B-MoT."""
+"""Unified GeneratorAdapter factory & checkpoint loader for Z-Image, SD3.5, BAGEL-7B-MoT, and SenseNova-U1.5."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from .bagel import BagelAdapter, BagelConfig
 from .base import GeneratorAdapter
 from .diffusers.sd35 import SD35Adapter, SD35Config
 from .diffusers.z_image import ZImageAdapter, ZImageConfig
+from .u15 import U15Adapter, U15Config
 
 
 def build_generator(
@@ -23,8 +24,8 @@ def build_generator(
     default_sd_size: int = 512,
     default_zimage_src: str | None = None,
     config_root: str | Path | None = None,
-) -> BagelAdapter | SD35Adapter | ZImageAdapter:
-    """Instantiate a supported GeneratorAdapter (`z_image_s3dit`, `diffusers_sd35`, `bagel_mot`)."""
+) -> BagelAdapter | SD35Adapter | U15Adapter | ZImageAdapter:
+    """Instantiate a supported GeneratorAdapter (`z_image_s3dit`, `diffusers_sd35`, `bagel_mot`, `sensenova_u15`)."""
     del config_root  # retained in signature for caller compatibility
     g = cfg["generator"]
     c = cfg.get("corrector", {})
@@ -90,6 +91,29 @@ def build_generator(
             **common,
         )
         return BagelAdapter.from_pretrained(config, device=device, attach_corrector=attach_corrector)
+
+    if adapter_name == "sensenova_u15":
+        cfg_int = g.get("cfg_interval", U15Config.cfg_interval)
+        config = U15Config(
+            model_path=g["model_path"],
+            source_path=g.get("source_path"),
+            width=int(g.get("width", 512)),
+            height=int(g.get("height", 512)),
+            num_inference_steps=int(g.get("num_inference_steps", 50)),
+            timestep_shift=float(g.get("timestep_shift", U15Config.timestep_shift)),
+            guidance_scale=float(g.get("guidance_scale", U15Config.guidance_scale)),
+            cfg_interval=(float(cfg_int[0]), float(cfg_int[1])),
+            cfg_norm=str(g.get("cfg_norm", U15Config.cfg_norm)),
+            t_eps=float(g.get("t_eps", U15Config.t_eps)),
+            lora_rank=int(c.get("rank", default_rank)),
+            lora_alpha=float(c["alpha"]) if c.get("alpha") is not None else U15Config.lora_alpha,
+            use_rslora=bool(c.get("use_rslora", U15Config.use_rslora)),
+            layer_scope=c.get("layer_scope", default_scope),
+            include_ff=bool(c.get("include_ff", U15Config.include_ff)),
+            activation_checkpointing=bool(c.get("activation_checkpointing", U15Config.activation_checkpointing)),
+            **common,
+        )
+        return U15Adapter.from_pretrained(config, device=device, attach_corrector=attach_corrector)
 
     raise ValueError(f"Unsupported generator adapter: {adapter_name}")
 

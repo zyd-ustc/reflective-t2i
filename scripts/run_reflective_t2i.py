@@ -1,4 +1,4 @@
-"""Unified CLI for reflective_t2i_v1 (Z-Image Base 6B, SD3.5-Large 8B, and BAGEL-7B-MoT)."""
+"""Unified CLI for reflective_t2i_v1 (Z-Image Base 6B, SD3.5-Large 8B, BAGEL-7B-MoT, and SenseNova-U1.5)."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from qwen_latent_cot.reflective_t2i.evaluation import (
 )
 from qwen_latent_cot.reflective_t2i.evaluation.benchmark import save_strip
 from qwen_latent_cot.reflective_t2i.generators import build_generator, load_corrector_weights
-from qwen_latent_cot.reflective_t2i.observers import BagelSelfObserver, LocalHFObserver, OpenAIVLMObserver
+from qwen_latent_cot.reflective_t2i.observers import BagelSelfObserver, LocalHFObserver, OpenAIVLMObserver, U15SelfObserver
 from qwen_latent_cot.reflective_t2i.training import LossConfig, RolloutConfig
 from qwen_latent_cot.reflective_t2i.training.dataset import (
     PreencodedEditPairDataset,
@@ -67,6 +67,10 @@ def _build_observer(
         if generator_adapter is None:
             raise ValueError("bagel_self observer requires an instantiated BagelAdapter")
         return BagelSelfObserver(generator_adapter)
+    if backend == "u15_self":
+        if generator_adapter is None:
+            raise ValueError("u15_self observer requires an instantiated U15Adapter")
+        return U15SelfObserver(generator_adapter, disable_thinking=eff_no_think)
     if backend == "openai_vlm":
         if not base_url:
             raise ValueError("--observer-url is required for openai_vlm backend")

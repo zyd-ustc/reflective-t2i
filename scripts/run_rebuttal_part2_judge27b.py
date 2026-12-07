@@ -111,7 +111,7 @@ def cmd_b_posthoc_ref1(args) -> None:
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
 
     device = _setup_device(args.device)
-    observer = _build_reflection_observer(cfg, device)
+    observer, _ = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(
         ReflectionPolicyConfig(
             confidence_threshold=float(cfg["reflection"].get("confidence_threshold", 0.75)),
@@ -210,7 +210,7 @@ def cmd_b_posthoc_ref2(args) -> None:
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
 
     device = _setup_device(args.device)
-    observer = _build_reflection_observer(cfg, device)
+    observer, _ = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(
         ReflectionPolicyConfig(
             confidence_threshold=float(cfg["reflection"].get("confidence_threshold", 0.75)),
@@ -315,7 +315,7 @@ def cmd_b_keep_best(args) -> None:
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
 
     device = _setup_device(args.device)
-    observer = _build_reflection_observer(cfg, device)
+    observer, _ = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(ReflectionPolicyConfig(compact_schema=True))
 
     for pos, case in enumerate(mine, 1):

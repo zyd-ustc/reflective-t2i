@@ -28,7 +28,7 @@ elif [ "${STATEFUL_R2:-}" = "0" ]; then
 fi
 RUN_KB="${RUN_KEEP_BEST:-1}"
 OBS_BACKEND="$("$U15_PY" -c "import json,sys; print(json.load(open(sys.argv[1])).get('observer',{}).get('backend',''))" "$CFG" 2>/dev/null || echo "")"
-if [ "$OBS_BACKEND" = "bagel_self" ]; then
+if [ "$OBS_BACKEND" = "bagel_self" ] || [ "$OBS_BACKEND" = "u15_self" ]; then
   REFLECT_PY="$U15_PY"
 else
   REFLECT_PY="$SCORE_PY"

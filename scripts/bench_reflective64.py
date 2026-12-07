@@ -41,7 +41,7 @@ from qwen_latent_cot.reflective_t2i.core import (
 )
 from qwen_latent_cot.reflective_t2i.evaluation import compute_hf_grad
 from qwen_latent_cot.reflective_t2i.generators import build_generator, load_corrector_weights
-from qwen_latent_cot.reflective_t2i.observers import BagelSelfObserver, LocalHFObserver
+from qwen_latent_cot.reflective_t2i.observers import BagelSelfObserver, LocalHFObserver, U15SelfObserver
 
 MODEL_8B = "/data/zyd_workspace/models/Qwen3-VL-8B-Instruct"
 DEFAULT_ZIMAGE_CORE = "/data/zyd_workspace/zimage-isochronic-correction/src"
@@ -170,6 +170,12 @@ def _build_reflection_observer(cfg: dict[str, Any], device: str) -> tuple[Observ
             cfg, device, attach_corrector=False, default_zimage_src=DEFAULT_ZIMAGE_CORE, config_root=ROOT
         )
         return BagelSelfObserver(ad), "BAGEL-7B-MoT Self-Observer (UND, zero extra weights)"
+    if backend == "u15_self":
+        ad = build_generator(
+            cfg, device, attach_corrector=False, default_zimage_src=DEFAULT_ZIMAGE_CORE, config_root=ROOT
+        )
+        eff_no_think = bool(ocfg.get("disable_thinking", True))
+        return U15SelfObserver(ad, disable_thinking=eff_no_think), "SenseNova-U1.5-8B-MoT Self-Observer (Qwen3 UND, zero extra weights)"
     return LocalHFObserver(MODEL_8B, device=device, disable_thinking=True), "Qwen3-VL-8B-Instruct (compact, disable_thinking=True)"
 
 
@@ -1280,6 +1286,7 @@ def cmd_merge(args):
         "z_image_s3dit": "Z-Image Base 6B",
         "diffusers_sd35": "SD3.5-Large 8B",
         "bagel_mot": "BAGEL-7B-MoT (UMM)",
+        "sensenova_u15": "SenseNova-U1.5-8B-MoT (Pixel UMM)",
     }.get(adapter_tag, adapter_tag)
     md = [
         f"# Reflective T2I — {model_title} Unified `LoRA` 1-Epoch Evaluation Report",

@@ -1872,3 +1872,51 @@ def test_u15_adapter_mot_isolation_batched_per_sample_tau_checkpointing_and_self
     judge = policy.choose_better(self_obs, Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32)), "Two red apples")
     assert judge.winner == "B" and judge.rolled_back is False
     assert "Image A:" in dummy_model._chat_queries[-1] and "Image B:" in dummy_model._chat_queries[-1]
+
+
+def test_bench_scripted_observer_r2_skips_inline_keep_best():
+    """Regression guard: bench_reflective64 cmd_gen_r1/cmd_gen_r2 replay via _ScriptedObserver
+    must pass keep_best_mode='none' so Round-2 never triggers query_images() NotImplementedError."""
+    from scripts.bench_reflective64 import _ScriptedObserver as BenchScriptedObserver
+    from scripts.bench_reflective64 import _build_pipeline_config
+
+    r1_json = json.dumps(
+        {
+            "counts": {"apple": 1},
+            "issue": "missing second apple",
+            "match": False,
+            "action": "add",
+            "instruction": "Add a second red apple to the right",
+            "rewrite": "Two red apples on a wooden table",
+            "conf": 0.95,
+        }
+    )
+    r2_json = json.dumps(
+        {
+            "counts": {"apple": 2},
+            "issue": "wrong color",
+            "match": False,
+            "action": "attr",
+            "instruction": "Recolor the right apple to bright red",
+            "rewrite": "Two bright red apples on a wooden table",
+            "conf": 0.90,
+        }
+    )
+
+    cfg_dir = Path(__file__).resolve().parents[1] / "configs" / "reflective_t2i"
+    for cfg_name in ("z_image.json", "sd35.json", "bagel.json", "sensenova_u15.json"):
+        cfg = json.loads((cfg_dir / cfg_name).read_text(encoding="utf-8"))
+        # Default preserves config keep_best_mode ('r2_only') for live inference
+        assert _build_pipeline_config(cfg, max_corrections=2).keep_best_mode == "r2_only"
+        # Explicit override used by cmd_gen_r1 / cmd_gen_r2 disables inline Keep-Best
+        pcfg_r2 = _build_pipeline_config(cfg, max_corrections=2, keep_best_mode="none")
+        assert pcfg_r2.keep_best_mode == "none"
+
+        gen = _StubFlowGenerator()
+        res = ReflectiveT2IPipeline(gen, BenchScriptedObserver([r1_json, r2_json]), pcfg_r2).run(
+            "Two bright red apples on a wooden table", seed=7, arm="C_reflective"
+        )
+        assert len(res.decisions) == 2
+        assert res.telemetry["keep_best_judgments"] == []
+        assert res.telemetry["rolled_back_rounds"] == []
+

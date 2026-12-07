@@ -9,6 +9,7 @@
 #   Stage 3: 64-NPU Low-Blur Operating Point Suite (ef=0.6, reusing deterministic A/B/R1 cache)
 #   Stage 4: 64-NPU Causal Ablations (C_noLoRA_rew06, C_v4_noRewriteTail, E_shuffled_edit) + DINOv3/SSIM Preservation
 #   Stage 5: 64-NPU Fair B_posthoc + B_R2_kb_r2 (U15SelfObserver) + Independent Qwen3.8-27B Judge across ALL U1.5 arms
+{
 set -eo pipefail
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
@@ -367,3 +368,5 @@ EOF
 echo "[$(date '+%F %T')] ============================================================"
 echo "[$(date '+%F %T')] SENSENOVA-U1.5-8B-MoT v4.1 FULL PIPELINE COMPLETE! Marker: ${DONE_MARKER}"
 echo "[$(date '+%F %T')] ============================================================"
+exit 0
+}

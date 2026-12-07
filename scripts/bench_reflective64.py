@@ -121,6 +121,7 @@ def _build_pipeline_config(
     trust_region_rho: float | None = None,
     rewind_progress: float | None = None,
     lookahead_steps: int | None = None,
+    keep_best_mode: str | None = None,
 ) -> PipelineConfig:
     gcfg, rcfg, ccfg = cfg["generator"], cfg["reflection"], cfg["corrector"]
     rew_p = rewind_progress if rewind_progress is not None else rcfg.get("rewind_progress", 0.06)
@@ -143,7 +144,7 @@ def _build_pipeline_config(
         concise_imperative=True,
         use_rewrite_in_tail=bool(rcfg.get("use_rewrite_in_tail", True)),
         stateful_r2=bool(rcfg.get("stateful_r2", True)),
-        keep_best_mode=str(rcfg.get("keep_best_mode", "r2_only")),  # type: ignore[arg-type]
+        keep_best_mode=str(keep_best_mode if keep_best_mode is not None else rcfg.get("keep_best_mode", "r2_only")),  # type: ignore[arg-type]
         keep_best_max_tokens=int(rcfg.get("keep_best_max_tokens", 48)),
         transition=TransitionConfig(
             read_progress=float(rcfg["read_progress"]),
@@ -362,6 +363,9 @@ def cmd_prefix(args):
     shard_path = sdir / f"pref_rank{args.rank:02d}.jsonl"
     done = {json.loads(l)["case_id"] for l in shard_path.read_text().splitlines() if l.strip()} if shard_path.exists() else set()
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
+    if not mine:
+        print(f"[prefix r{args.rank:02d}] all cases already done, skipping.", flush=True)
+        return
 
     device = _setup_device(args.device)
     adapter = build_generator(
@@ -413,6 +417,10 @@ def cmd_reflect_r1(args):
     shard_path = sdir / f"ref1_rank{args.rank:02d}.jsonl"
     done = {json.loads(l)["case_id"] for l in shard_path.read_text().splitlines() if l.strip()} if shard_path.exists() else set()
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
+    cal_path = out_dir / "vlm_timing.json"
+    if not mine and (args.rank != 0 or cal_path.exists()):
+        print(f"[ref-r1 r{args.rank:02d}] all cases already done, skipping.", flush=True)
+        return
 
     device = _setup_device(args.device)
     observer, obs_label = _build_reflection_observer(cfg, device)
@@ -424,7 +432,6 @@ def cmd_reflect_r1(args):
         )
     )
 
-    cal_path = out_dir / "vlm_timing.json"
     if args.rank == 0 and not cal_path.exists():
         sample_cases = cases[:14]
         for sc in sample_cases[:2]:
@@ -486,8 +493,12 @@ def cmd_gen_r1(args):
     shard_path = sdir / f"r1_rank{args.rank:02d}.jsonl"
     done = {json.loads(l)["case_id"] for l in shard_path.read_text().splitlines() if l.strip()} if shard_path.exists() else set()
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
+    tel_path = out_dir / "corrector_telemetry.json"
+    if not mine and (args.rank != 0 or tel_path.exists()):
+        print(f"[gen-r1 r{args.rank:02d}] all cases already done, skipping.", flush=True)
+        return
 
-    need_model = any(ref1_by_id[c["case_id"]]["triggered"] for c in mine) or args.rank == 0
+    need_model = any(ref1_by_id[c["case_id"]]["triggered"] for c in mine) or (args.rank == 0 and not tel_path.exists())
     device = _setup_device(args.device)
     adapter = None
     if need_model:
@@ -518,6 +529,7 @@ def cmd_gen_r1(args):
         trust_region_rho=args.trust_region_rho,
         rewind_progress=args.rewind_progress,
         lookahead_steps=args.lookahead_steps,
+        keep_best_mode="none",
     )
 
     with torch.no_grad():
@@ -613,6 +625,9 @@ def cmd_reflect_r2(args):
     shard_path = sdir / f"ref2_rank{args.rank:02d}.jsonl"
     done = {json.loads(l)["case_id"] for l in shard_path.read_text().splitlines() if l.strip()} if shard_path.exists() else set()
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
+    if not mine:
+        print(f"[ref-r2 r{args.rank:02d}] all cases already done, skipping.", flush=True)
+        return
 
     device = _setup_device(args.device)
     observer, _ = _build_reflection_observer(cfg, device)
@@ -699,6 +714,9 @@ def cmd_gen_r2(args):
     shard_path = sdir / f"r2_rank{args.rank:02d}.jsonl"
     done = {json.loads(l)["case_id"] for l in shard_path.read_text().splitlines() if l.strip()} if shard_path.exists() else set()
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
+    if not mine:
+        print(f"[gen-r2 r{args.rank:02d}] all cases already done, skipping.", flush=True)
+        return
 
     need_model = any(
         ref2_by_id[c["case_id"]]["C_r2"]["triggered"]
@@ -724,6 +742,7 @@ def cmd_gen_r2(args):
         trust_region_rho=args.trust_region_rho,
         rewind_progress=args.rewind_progress,
         lookahead_steps=args.lookahead_steps,
+        keep_best_mode="none",
     )
 
     with torch.no_grad():
@@ -806,9 +825,13 @@ def cmd_keep_best(args):
         else set()
     )
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
+    cal_path = out_dir / "vlm_judge_timing.json"
+    if not mine and (args.rank != 0 or cal_path.exists()):
+        print(f"[keep-best r{args.rank:02d}] all cases already done, skipping.", flush=True)
+        return
 
     device = _setup_device(args.device)
-    observer, _ = _build_reflection_observer(cfg, device)
+    observer, obs_label = _build_reflection_observer(cfg, device)
     policy = ReflectionPolicy(
         ReflectionPolicyConfig(
             confidence_threshold=float(rcfg.get("confidence_threshold", 0.75)),
@@ -825,7 +848,6 @@ def cmd_keep_best(args):
         return base_dir / rel_p
 
     # Calibrate single-NPU pairwise judge latency once on rank 0
-    cal_path = out_dir / "vlm_judge_timing.json"
     if args.rank == 0 and not cal_path.exists():
         trig_cases = [c for c in cases if r1[c["case_id"]]["r1_triggered"]][:14]
         for sc in trig_cases[:2]:
@@ -850,7 +872,7 @@ def cmd_keep_best(args):
             _sync(device)
             times.append(time.perf_counter() - t0)
         cal = {
-            "vlm": "Qwen3-VL-8B-Instruct (pairwise keep-best, disable_thinking=True)",
+            "vlm": f"{obs_label} (pairwise keep-best)",
             "max_new_tokens": max_tok,
             "trials": len(times),
             "t_vlm_judge_sec": round(float(np.mean(times)) if times else 0.5, 4),
@@ -1014,6 +1036,7 @@ def cmd_calibrate_hw(args):
         trust_region_rho=args.trust_region_rho,
         rewind_progress=args.rewind_progress,
         lookahead_steps=args.lookahead_steps,
+        keep_best_mode="none",
     )
 
     prompt_sample = "a photo of two red apples to the left of a blue mug"
@@ -1090,6 +1113,12 @@ def cmd_calibrate_hw(args):
     mean_enc_edit = float(np.mean(t_enc_edit))
     mean_nat = float(np.mean(t_nat))
     mean_edit = float(np.mean(t_edit))
+    obs_backend = str(cfg.get("observer", {}).get("backend", ""))
+    obs_hbm_note = (
+        f"Zero extra observer HBM ({obs_backend} reuses the loaded UMM understanding tower)."
+        if obs_backend in ("bagel_self", "u15_self")
+        else "Frozen Qwen3-VL-8B-Instruct observer requires ~16.5 GB HBM (shared with B_rewrite_resample / B_posthoc; not included in generator-only HBM)."
+    )
     cal = {
         "trials": n_trials,
         "lookahead_steps": lookahead_steps,
@@ -1099,7 +1128,7 @@ def cmd_calibrate_hw(args):
         "native_peak_hbm_gb": native_hbm_gb,
         "rslora_peak_hbm_gb": rslora_hbm_gb,
         "rslora_hbm_overhead_gb": round(rslora_hbm_gb - native_hbm_gb, 3),
-        "observer_hbm_note": "Frozen Qwen3-VL-8B-Instruct observer requires ~16.5 GB HBM (shared with B_rewrite_resample / B_posthoc; not included in generator-only HBM).",
+        "observer_hbm_note": obs_hbm_note,
         "t_encode_prompt_sec": round(mean_enc_prompt, 4),
         "t_encode_edit_sec": round(mean_enc_edit, 4),
         "t_native_sec": round(mean_nat, 4),
@@ -1137,6 +1166,9 @@ def cmd_score_and_audit(args):
     audit_set = set(trig_ids[::stride][:96])
 
     mine = [c for i, c in enumerate(cases) if i % args.world == args.rank and c["case_id"] not in done]
+    if not mine:
+        print(f"[score r{args.rank:02d}] all cases already done, skipping.", flush=True)
+        return
     device = _setup_device(args.device)
     observer = LocalHFObserver(MODEL_8B, device=device, disable_thinking=True)
     scorer = _build_scorer(observer)

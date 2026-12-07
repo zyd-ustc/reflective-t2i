@@ -104,7 +104,7 @@ echo "[$(date '+%F %T')] =======================================================
 if [ "$WAIT_FOR_SD35" = "1" ]; then
   echo "[$(date '+%F %T')] [Pre-Stage] Waiting for active SD3.5 pipeline (run_sd35_v41_full_pipeline64.sh) to finish..."
   tick=0
-  while pgrep -f "run_sd35_v41_full_pipeline64.sh" >/dev/null 2>&1; do
+  while pgrep -f "[r]un_sd35_v41_full_pipeline64.sh" >/dev/null 2>&1; do
     if [ $(( tick % 10 )) -eq 0 ]; then
       echo "[$(date '+%F %T')] [Pre-Stage] SD3.5 pipeline still running (tick=${tick}, sleeping 60s)..."
     fi
@@ -121,12 +121,12 @@ fi
 
 if [ -n "$SYNC_FROM_DIR" ] && [ "$(readlink -f "$SYNC_FROM_DIR")" != "$(readlink -f "$CODE")" ]; then
   echo "[$(date '+%F %T')] [Pre-Stage] Syncing verified Mode A code: ${SYNC_FROM_DIR} -> ${CODE}"
-  rsync -a \
+  tar -cf - \
     --exclude='.git' \
     --exclude='__pycache__' \
     --exclude='.pytest_cache' \
     --exclude='*.pyc' \
-    "${SYNC_FROM_DIR}/" "${CODE}/"
+    -C "${SYNC_FROM_DIR}" . | tar -xf - -C "${CODE}"
   echo "[$(date '+%F %T')] [Pre-Stage] Running post-sync unit tests in ${CODE}..."
   PYTHONPATH="${PYPATH}" "$U15_PY" -m pytest -q "${CODE}/tests/test_reflective_t2i.py"
 fi

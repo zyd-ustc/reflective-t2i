@@ -326,20 +326,32 @@ class GeneratorAdapter(ABC):
         steps: int,
         cfg_interval: tuple[float, float],
     ) -> list[float]:
-        """Build lookahead/draft nodes placing the final refinement hop outside cfg_interval."""
+        """Build lookahead/draft nodes respecting `cfg_interval[1]` without CFG overshoot.
+
+        When `start_p < cfg_interval[1]`, places the last intermediate node just past
+        `cfg_interval[1]` (`min(0.92, hi + 0.01)`) so CFG-guided Euler hops never overshoot
+        beyond the model's native CFG cutoff (e.g. `hi=0.60` for BAGEL -> `[0.24, 0.425, 0.61, 1.0]`;
+        `hi=0.80` for Z-Image/SD3.5/U1.5 -> `[0.24, 0.525, 0.81, 1.0]`), while keeping the final
+        hop strictly unguided (exact 5 NFEs for `steps=3`).
+        """
         k = max(1, int(steps))
         p_s = float(start_p)
         hi = float(cfg_interval[1])
         if k == 1:
             return [p_s, 1.0]
         if k == 2:
-            mid = max(min(0.92, 0.5 * (p_s + 1.0)), min(0.82, hi + 0.01))
+            if hi > p_s + 0.04:
+                mid = min(0.92, hi + 0.01)
+            else:
+                mid = min(0.92, 0.5 * (p_s + 1.0))
             return [p_s, mid, 1.0] if mid > p_s + 1e-3 else [p_s, 1.0]
         if k == 3:
-            # Place step 3 outside cfg_interval (1 unguided NFE) and bisect [p_s, mid2] cleanly:
-            # e.g. p_s=0.24, hi=0.80 -> [0.24, 0.525, 0.81, 1.0] (max Δp=0.285 vs 0.57, only +2 NFEs).
-            mid2 = max(min(0.92, p_s + 0.72 * (1.0 - p_s)), min(0.82, hi + 0.01))
-            mid1 = 0.5 * (p_s + mid2)
+            if hi > p_s + 0.08:
+                mid2 = min(0.92, hi + 0.01)
+                mid1 = 0.5 * (p_s + mid2)
+            else:
+                mid2 = min(0.92, p_s + (2.0 / 3.0) * (1.0 - p_s))
+                mid1 = p_s + (1.0 / 3.0) * (1.0 - p_s)
             if mid2 > mid1 + 1e-3 and mid1 > p_s + 1e-3:
                 return [p_s, mid1, mid2, 1.0]
         return preview_progress_subgrid(self.progress_grid(), p_s, steps=k)

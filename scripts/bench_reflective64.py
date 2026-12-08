@@ -466,11 +466,13 @@ def cmd_reflect_r1(args):
             "benchmark": case["benchmark"],
             "triggered": trig,
             "outcome": dec.outcome,
+            "gated_by": dec.gated_by,
             "action": dec.action,
             "issue": str((dec.raw or {}).get("audit", {}).get("issue") or ""),
             "instruction": dec.instruction,
             "target_rewrite": dec.target_rewrite or case["prompt"],
             "confidence": dec.confidence,
+            "audit_raw": str((dec.raw or {}).get("audit_raw") or ""),
         }
         with shard_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -666,10 +668,12 @@ def cmd_reflect_r2(args):
                 b_r2_dict = {
                     "triggered": dec_b.outcome == "edit" and bool(dec_b.instruction),
                     "outcome": dec_b.outcome,
+                    "gated_by": dec_b.gated_by,
                     "action": dec_b.action,
                     "instruction": dec_b.instruction,
                     "target_rewrite": dec_b.target_rewrite or case["prompt"],
                     "confidence": dec_b.confidence,
+                    "audit_raw": str((dec_b.raw or {}).get("audit_raw") or ""),
                 }
             c_trig2 = dec_c.outcome == "edit" and bool(dec_c.instruction)
             rec = {
@@ -679,12 +683,14 @@ def cmd_reflect_r2(args):
                 "C_r2": {
                     "triggered": c_trig2,
                     "outcome": dec_c.outcome,
+                    "gated_by": dec_c.gated_by,
                     "action": dec_c.action,
                     "issue": str((dec_c.raw or {}).get("audit", {}).get("issue") or ""),
                     "instruction": dec_c.instruction,
                     "target_rewrite": dec_c.target_rewrite or case["prompt"],
                     "confidence": dec_c.confidence,
                     "r2_repeat_jaccard": _inst_jaccard(prev_inst, dec_c.instruction) if c_trig2 else 0.0,
+                    "audit_raw": str((dec_c.raw or {}).get("audit_raw") or ""),
                 },
                 "B_r2": b_r2_dict,
             }

@@ -129,10 +129,13 @@ def cmd_b_posthoc_ref1(args) -> None:
             "case_id": cid,
             "benchmark": case["benchmark"],
             "triggered": trig,
+            "outcome": dec.outcome,
+            "gated_by": dec.gated_by,
             "action": dec.action if trig else "none",
             "instruction": dec.instruction if trig else "",
             "target_rewrite": dec.target_rewrite or case["prompt"],
             "confidence": round(float(dec.confidence), 4),
+            "audit_raw": str((dec.raw or {}).get("audit_raw") or ""),
         }
         with shard_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -233,9 +236,13 @@ def cmd_b_posthoc_ref2(args) -> None:
             "case_id": cid,
             "checked": True,
             "triggered": trig,
+            "outcome": dec.outcome,
+            "gated_by": dec.gated_by,
             "action": dec.action if trig else "none",
             "instruction": dec.instruction if trig else "",
             "target_rewrite": dec.target_rewrite or case["prompt"],
+            "confidence": round(float(dec.confidence), 4),
+            "audit_raw": str((dec.raw or {}).get("audit_raw") or ""),
         }
         with shard_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")

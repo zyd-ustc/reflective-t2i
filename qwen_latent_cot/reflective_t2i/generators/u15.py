@@ -148,6 +148,9 @@ class U15Config:
     use_rslora: bool = True
     layer_scope: str | Sequence[int] = "no_tail2"
     include_ff: bool = True
+    enable_text_kv_adapter: bool = False
+    text_kv_rank: int = 64
+    text_kv_alpha: float | None = 16.0
     activation_checkpointing: bool = True
 
 
@@ -306,6 +309,24 @@ class U15Adapter(GeneratorAdapter):
                 lora_cfg,
                 num_blocks=num_blocks,
             )
+            if config.enable_text_kv_adapter and int(config.text_kv_rank) > 0:
+                layer_kv_dims: dict[int, int] = {}
+                for idx, layer in enumerate(getattr(self.decoder, "layers", ())):
+                    k_mod = getattr(layer.self_attn, "k_proj", None)
+                    if k_mod is not None and hasattr(k_mod, "out_features"):
+                        layer_kv_dims[idx] = int(k_mod.out_features)
+                    else:
+                        n_kv = int(getattr(layer.self_attn, "num_key_value_heads", 0))
+                        h_d = int(getattr(layer.self_attn, "head_dim", 0))
+                        if n_kv > 0 and h_d > 0:
+                            layer_kv_dims[idx] = n_kv * h_d
+                self.corrector.attach_text_kv_adapters(
+                    layer_kv_dims,
+                    rank=int(config.text_kv_rank),
+                    alpha=config.text_kv_alpha,
+                    use_rslora=bool(config.use_rslora),
+                    device=self._device,
+                )
             if config.init_weights_path:
                 distributed = dist.is_initialized() and dist.get_world_size() > 1
                 if not distributed or dist.get_rank() == 0:
@@ -632,6 +653,8 @@ class U15Adapter(GeneratorAdapter):
             if kv_lens[0] > 0:
                 pk = torch.stack([p.key_cache[layer_idx] for p in prefixes], dim=0).to(k_cur.dtype)
                 pv = torch.stack([p.value_cache[layer_idx] for p in prefixes], dim=0).to(v_cur.dtype)
+                if self.corrector is not None:
+                    pk, pv = self.corrector.adapt_text_kv(layer_idx, pk, pv, layout="bhld")
                 k_cat = torch.cat([pk, k_cur], dim=2)
                 v_cat = torch.cat([pv, v_cur], dim=2)
             else:
@@ -650,6 +673,8 @@ class U15Adapter(GeneratorAdapter):
                 if pref.kv_len > 0:
                     pk = pref.key_cache[layer_idx].unsqueeze(0).to(ki.dtype)
                     pv = pref.value_cache[layer_idx].unsqueeze(0).to(vi.dtype)
+                    if self.corrector is not None:
+                        pk, pv = self.corrector.adapt_text_kv(layer_idx, pk, pv, layout="bhld")
                     ki = torch.cat([pk, ki], dim=2)
                     vi = torch.cat([pv, vi], dim=2)
                 if gqa_rep > 1:

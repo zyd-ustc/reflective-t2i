@@ -102,21 +102,26 @@ class BagelSelfObserver(ObserverBackend):
         kv_lens = [0]
         ropes = [0]
 
-        # Match official Bagel.chat() turn structure: prefill image(s) first, then fold
-        # `system_prompt` into the post-image user text turn. Sending an arbitrary system
-        # prompt as a standalone turn before ViT tokens puts BAGEL-UND out-of-distribution
-        # (that slot is reserved for VLM_THINK_SYSTEM_PROMPT) and degrades JSON compliance.
+        # Match official Bagel.chat() turn structure for both single-image and multi-image queries:
+        # prefill ALL ViT image(s) first, then fold `system_prompt` and image ordering labels into
+        # the single post-image user text turn. Sending text turns ("Image A:", system prompt, etc.)
+        # before ViT tokens puts BAGEL-UND out-of-distribution (that slot is reserved for
+        # VLM_THINK_SYSTEM_PROMPT) and degrades pairwise/JSON accuracy.
         pil_imgs = [im.convert("RGB") for im in images]
-        if len(pil_imgs) == 2:
-            cache, kv_lens, ropes = self._prefill_text(cache, kv_lens, ropes, "Image A:")
-            cache, kv_lens, ropes = self._prefill_vit(cache, kv_lens, ropes, pil_imgs[0])
-            cache, kv_lens, ropes = self._prefill_text(cache, kv_lens, ropes, "Image B:")
-            cache, kv_lens, ropes = self._prefill_vit(cache, kv_lens, ropes, pil_imgs[1])
-        else:
-            for pil_img in pil_imgs:
-                cache, kv_lens, ropes = self._prefill_vit(cache, kv_lens, ropes, pil_img)
+        for pil_img in pil_imgs:
+            cache, kv_lens, ropes = self._prefill_vit(cache, kv_lens, ropes, pil_img)
 
-        full_prompt = f"{str(system_prompt).strip()}\n\n{prompt}" if system_prompt else str(prompt)
+        prompt_parts: list[str] = []
+        if system_prompt:
+            prompt_parts.append(str(system_prompt).strip())
+        if len(pil_imgs) == 2:
+            prompt_parts.append("Image A is the first image shown above. Image B is the second image shown above.")
+        elif len(pil_imgs) > 2:
+            prompt_parts.append(
+                f"The {len(pil_imgs)} images shown above are Image 1 through Image {len(pil_imgs)} in order."
+            )
+        prompt_parts.append(str(prompt))
+        full_prompt = "\n\n".join(part for part in prompt_parts if part)
         cache, kv_lens, ropes = self._prefill_text(cache, kv_lens, ropes, full_prompt)
 
         start_in = self.model.prepare_start_tokens(kv_lens, ropes, self.new_token_ids)

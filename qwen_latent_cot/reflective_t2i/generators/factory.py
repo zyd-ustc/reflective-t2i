@@ -87,6 +87,13 @@ def build_generator(
             use_rslora=bool(c.get("use_rslora", BagelConfig.use_rslora)),
             layer_scope=c.get("layer_scope", default_scope),
             include_ff=bool(c.get("include_ff", BagelConfig.include_ff)),
+            enable_text_kv_adapter=bool(c.get("enable_text_kv_adapter", BagelConfig.enable_text_kv_adapter)),
+            text_kv_rank=int(c.get("text_kv_rank", BagelConfig.text_kv_rank)),
+            text_kv_alpha=(
+                float(c["text_kv_alpha"])
+                if c.get("text_kv_alpha") is not None
+                else BagelConfig.text_kv_alpha
+            ),
             activation_checkpointing=bool(c.get("activation_checkpointing", BagelConfig.activation_checkpointing)),
             **common,
         )
@@ -110,6 +117,13 @@ def build_generator(
             use_rslora=bool(c.get("use_rslora", U15Config.use_rslora)),
             layer_scope=c.get("layer_scope", default_scope),
             include_ff=bool(c.get("include_ff", U15Config.include_ff)),
+            enable_text_kv_adapter=bool(c.get("enable_text_kv_adapter", U15Config.enable_text_kv_adapter)),
+            text_kv_rank=int(c.get("text_kv_rank", U15Config.text_kv_rank)),
+            text_kv_alpha=(
+                float(c["text_kv_alpha"])
+                if c.get("text_kv_alpha") is not None
+                else U15Config.text_kv_alpha
+            ),
             activation_checkpointing=bool(c.get("activation_checkpointing", U15Config.activation_checkpointing)),
             **common,
         )

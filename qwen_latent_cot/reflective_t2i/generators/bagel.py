@@ -286,6 +286,9 @@ class BagelConfig:
     use_rslora: bool = True
     layer_scope: str | Sequence[int] = "no_tail2"
     include_ff: bool = True
+    enable_text_kv_adapter: bool = False
+    text_kv_rank: int = 64
+    text_kv_alpha: float | None = 16.0
     activation_checkpointing: bool = True
     vit_max_image_size: int = 980
     vit_min_image_size: int = 224
@@ -378,6 +381,18 @@ class BagelAdapter(GeneratorAdapter):
                 lora_cfg,
                 num_blocks=num_blocks,
             )
+            if config.enable_text_kv_adapter and int(config.text_kv_rank) > 0:
+                layer_kv_dims = {
+                    idx: int(layer.self_attn.num_key_value_heads) * int(layer.self_attn.head_dim)
+                    for idx, layer in enumerate(getattr(llm_backbone, "layers", ()))
+                }
+                self.corrector.attach_text_kv_adapters(
+                    layer_kv_dims,
+                    rank=int(config.text_kv_rank),
+                    alpha=config.text_kv_alpha,
+                    use_rslora=bool(config.use_rslora),
+                    device=self._device,
+                )
             if config.init_weights_path:
                 distributed = dist.is_initialized() and dist.get_world_size() > 1
                 if not distributed or dist.get_rank() == 0:
@@ -787,6 +802,8 @@ class BagelAdapter(GeneratorAdapter):
             if kv_lens[0] > 0:
                 pk = torch.stack([p.key_cache[layer_idx] for p in prefixes], dim=0).to(dtype)
                 pv = torch.stack([p.value_cache[layer_idx] for p in prefixes], dim=0).to(dtype)
+                if self.corrector is not None:
+                    pk, pv = self.corrector.adapt_text_kv(layer_idx, pk, pv, layout="blhd")
                 k_cat = torch.cat([pk, k_all], dim=1)
                 v_cat = torch.cat([pv, v_all], dim=1)
             else:
@@ -806,6 +823,8 @@ class BagelAdapter(GeneratorAdapter):
                 if pref.kv_len > 0:
                     pk = pref.key_cache[layer_idx].unsqueeze(0).to(dtype)
                     pv = pref.value_cache[layer_idx].unsqueeze(0).to(dtype)
+                    if self.corrector is not None:
+                        pk, pv = self.corrector.adapt_text_kv(layer_idx, pk, pv, layout="blhd")
                     ki = torch.cat([pk, k_all[i : i + 1]], dim=1).transpose(1, 2)
                     vi = torch.cat([pv, v_all[i : i + 1]], dim=1).transpose(1, 2)
                 else:

@@ -3,6 +3,7 @@
 from .latent_lora import (
     LatentLoRAConfig,
     LatentLoRACorrector,
+    SwitchableKVResidual,
     SwitchableLoRALinear,
     TokenMaskContext,
     resolve_layer_indices,
@@ -11,6 +12,7 @@ from .latent_lora import (
 __all__ = [
     "LatentLoRAConfig",
     "LatentLoRACorrector",
+    "SwitchableKVResidual",
     "SwitchableLoRALinear",
     "TokenMaskContext",
     "resolve_layer_indices",

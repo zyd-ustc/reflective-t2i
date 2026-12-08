@@ -512,6 +512,8 @@ def test_reflection_policy_gating_strict_schema_stateful_r2_and_conservative_kee
     )
 
     assert '"issue"' in COMPACT_AUDIT_TEMPLATE
+    assert '"verdict_conf"' in COMPACT_AUDIT_TEMPLATE
+    assert "NEVER output image-prompt match ratio" in COMPACT_AUDIT_TEMPLATE
     assert "WHICH object and WHERE" in COMPACT_AUDIT_TEMPLATE
     assert "<= 16 words" in STATEFUL_HISTORY_BLOCK
     assert "neutrally" in STATEFUL_HISTORY_BLOCK
@@ -559,6 +561,29 @@ def test_reflection_policy_gating_strict_schema_stateful_r2_and_conservative_kee
     for payload, expected_gate in malformed:
         d = policy.reflect(_ScriptedObserver([json.dumps(payload)]), img, "a photo of a dog")
         assert d.outcome == "gated_noop" and d.gated_by == expected_gate
+
+    # Compatibility with new/legacy confidence keys (`verdict_conf`, `audit_conf`, `confidence`, `conf`, numeric string)
+    # and action synonyms (`recolor`, `replace`, `delete`, `reposition`, `insert`, `swap`)
+    compat_cases = [
+        ({"match": False, "action": "recolor", "instruction": "Recolor the cup red", "verdict_conf": 0.95}, "attr", 0.95),
+        ({"match": False, "action": "delete", "instruction": "Remove the extra apple", "audit_conf": 0.91}, "remove", 0.91),
+        ({"match": False, "action": "reposition", "instruction": "Move the dog left", "confidence": "0.88"}, "move", 0.88),
+        ({"match": False, "action": "insert", "instruction": "Add one vase on the table", "conf": 0.90}, "add", 0.90),
+    ]
+    for payload, exp_action, exp_conf in compat_cases:
+        d = policy.reflect(_ScriptedObserver([json.dumps(payload)]), img, "test prompt")
+        assert d.outcome == "edit"
+        assert d.action == exp_action
+        assert d.confidence == pytest.approx(exp_conf)
+        assert d.gated_by is None
+
+    # Repair BPE double-brace typo right after nested `"counts":{...}},"` without breaking strict parse failures
+    typo_raw = (
+        '{"counts":{"pizza":2}},"issue":"extra slice lines","match":false,"action":"remove",'
+        '"instruction":"Remove the extra cut lines on the left pizza","rewrite":"two pizzas","verdict_conf":0.95}'
+    )
+    d_typo = policy.reflect(_ScriptedObserver([typo_raw]), img, "two pizzas")
+    assert d_typo.outcome == "edit" and d_typo.action == "remove" and d_typo.confidence == pytest.approx(0.95)
 
     # Conservative pairwise Keep-Best: parse failure MUST default to winner="A" (rolled_back=True)
     obs_bad_kb = _ScriptedObserver([], multi_responses=["unparseable garbage response"])
@@ -758,16 +783,23 @@ def test_reuse_preview_step_nfe_accounting_and_base_anchor_direct_v():
 def test_3step_preview_stateful_r2_keep_best_and_early_cfg_frac():
     from scripts.bench_reflective64 import _build_pipeline_config, _inst_jaccard
 
-    # 1. 3-step preview nodes place step 3 outside cfg_interval -> exact 5 NFEs
+    # 1. 3-step preview nodes respect cfg_interval[1] without CFG overshoot -> exact 5 NFEs
     gen = _StubFlowGenerator()
     nodes3 = gen._preview_nodes(0.24, 3, (0.0, 0.80))
     assert nodes3 == [pytest.approx(0.24), pytest.approx(0.525), pytest.approx(0.81), pytest.approx(1.0)]
+    nodes3_bagel = gen._preview_nodes(0.24, 3, (0.0, 0.60))
+    assert nodes3_bagel == [pytest.approx(0.24), pytest.approx(0.425), pytest.approx(0.61), pytest.approx(1.0)]
+    nodes3_u15 = gen._preview_nodes(0.34, 3, (0.0, 0.80))
+    assert nodes3_u15 == [pytest.approx(0.34), pytest.approx(0.575), pytest.approx(0.81), pytest.approx(1.0)]
     state_p0 = LatentState(tensor=torch.zeros(1, 4, 2, 2), progress=0.24)
     orig_cond = gen.encode_prompt("two apples")
     null_cond = gen.encode_prompt(None)
     with gen.track_nfe() as nfe3:
         _, _, _ = gen.lookahead_preview_with_cache(state_p0, orig_cond, null_cond, 4.0, steps=3, cfg_interval=(0.0, 0.80))
     assert nfe3["total"] == 5
+    with gen.track_nfe() as nfe3_bagel:
+        _, _, _ = gen.lookahead_preview_with_cache(state_p0, orig_cond, null_cond, 4.0, steps=3, cfg_interval=(0.0, 0.60))
+    assert nfe3_bagel["total"] == 5
 
     # 2. Distinct R1/R2 tensors verify stateful R2 history & Keep-Best exact rollback
     class _DeltaGen(_StubFlowGenerator):
@@ -900,6 +932,12 @@ def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
         "rewind_non_move_prob",
         "loss_mode",
     }
+    expected_windows = {
+        "z_image.json": (0.24, 0.06, 0.16, False),
+        "sd35.json": (0.24, 0.06, 0.16, False),
+        "bagel.json": (0.24, 0.04, 0.20, True),
+        "sensenova_u15.json": (0.34, 0.04, 0.24, True),
+    }
     for fname, adapter_name in (
         ("z_image.json", "z_image_s3dit"),
         ("sd35.json", "diffusers_sd35"),
@@ -910,15 +948,16 @@ def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
         all_keys = set(cfg["reflection"]) | set(cfg["corrector"]) | set(cfg["training"])
         assert not (all_keys & forbidden_keys), f"Dead keys in {fname}: {all_keys & forbidden_keys}"
 
+        exp_read, exp_rew, exp_stop, exp_kv = expected_windows[fname]
         assert cfg["protocol"] == "reflective_t2i_v1"
         assert cfg["generator"]["adapter"] == adapter_name
         assert cfg["observer"]["max_new_tokens"] == 192
         assert cfg["observer"]["disable_thinking"] is True
 
         rcfg = cfg["reflection"]
-        assert rcfg["read_progress"] == pytest.approx(0.24)
-        assert rcfg["rewind_progress"] == pytest.approx(0.06)
-        assert rcfg["stop_progress"] == pytest.approx(0.16)
+        assert rcfg["read_progress"] == pytest.approx(exp_read)
+        assert rcfg["rewind_progress"] == pytest.approx(exp_rew)
+        assert rcfg["stop_progress"] == pytest.approx(exp_stop)
         assert rcfg["lookahead_steps"] == 3
         assert rcfg["reuse_preview_step"] is True
         assert rcfg["use_rewrite_in_tail"] is True
@@ -936,9 +975,13 @@ def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
         assert ccfg["edit_cfg_early_frac"] == pytest.approx(1.0)
         assert ccfg["trust_region_rho"] == pytest.approx(1.3)
         assert ccfg["condition_mode"] == "native_prompt_plus_feedback"
+        if exp_kv:
+            assert ccfg["enable_text_kv_adapter"] is True
+            assert ccfg["text_kv_rank"] == 64
+            assert ccfg["text_kv_alpha"] == pytest.approx(16.0)
 
         tcfg = cfg["training"]
-        assert tcfg["fixed_start_progress"] == pytest.approx(0.06)
+        assert tcfg["fixed_start_progress"] == pytest.approx(exp_rew)
         assert tcfg["tau_margin"] == pytest.approx(0.015)
         assert tcfg["micro_batch_size"] == 2
         assert tcfg["grad_accum"] == 2
@@ -1411,7 +1454,7 @@ def test_bagel_adapter_mot_isolation_renorm_batched_tau_checkpointing_and_self_o
             return {"start_tok": torch.tensor([new_token_ids["bos_token_id"]])}
 
         def generate_text(self, past_key_values, max_length, do_sample, temperature, end_token_id, start_tok):
-            if any("Image A:" in s for s in self._chat_log):
+            if self._chat_log.count("<vit:1>") >= 2 or any("Image A is the first image" in s for s in self._chat_log):
                 return torch.tensor([[1], [3], [2]])  # maps to pairwise winner JSON
             return torch.tensor([[1], [4], [2]])  # maps to compact audit JSON
 
@@ -1466,6 +1509,9 @@ def test_bagel_adapter_mot_isolation_renorm_batched_tau_checkpointing_and_self_o
             use_rslora=True,
             layer_scope="no_tail2",
             include_ff=True,
+            enable_text_kv_adapter=True,
+            text_kv_rank=4,
+            text_kv_alpha=8.0,
             activation_checkpointing=True,
         ),
         bagel_mods=mods,
@@ -1473,12 +1519,14 @@ def test_bagel_adapter_mot_isolation_renorm_batched_tau_checkpointing_and_self_o
     )
     adapter.vit_transform = lambda im: im
 
-    # 1. Deterministic VAE reg.sample=False and physical MoT isolation (4 active layers * 7 GEN linears = 28)
+    # 1. Deterministic VAE reg.sample=False and physical MoT isolation (4 active layers * 7 GEN linears = 28 + 8 text-KV adapters)
     assert adapter.vae.reg.sample is False
     wrapped = adapter.corrector.wrapped
     assert len(wrapped) == 28
     assert all("_moe_gen" in k for k in wrapped)
     assert all(not k.startswith(("layers.4.", "layers.5.")) for k in wrapped)
+    assert len(adapter.corrector.kv_adapters) == 8
+    assert all(not k.startswith(("layers.4.", "layers.5.")) for k in adapter.corrector.kv_adapters)
 
     # 2. Progress grid check (50 nodes, p in [0, 1], window [0.06, 0.16] spans ~10 native intervals)
     grid = adapter.progress_grid()
@@ -1520,13 +1568,26 @@ def test_bagel_adapter_mot_isolation_renorm_batched_tau_checkpointing_and_self_o
         for name, p in adapter.corrector.trainable_parameters().items()
         if ".lora_b." in name
     ]
-    assert all(g > 0.0 for g in b_grads), "All GEN-LoRA B matrices should receive non-zero gradients"
+    assert len(b_grads) == 28 + 8
+    assert all(g > 0.0 for g in b_grads), "All GEN-LoRA and Text-KV B matrices should receive non-zero gradients"
     # Verify frozen UND weights have zero/None gradients
     for layer in dummy_model.language_model.model.layers:
         assert layer.self_attn.q_proj.weight.grad is None
+        assert layer.self_attn.k_proj.weight.grad is None
+        assert layer.self_attn.v_proj.weight.grad is None
         assert layer.mlp.gate_proj.weight.grad is None
 
-    # 6. BagelSelfObserver single-image audit and two-image Keep-Best (official Bagel.chat() turn order)
+    # 5b. Non-zero Text-KV weights alter use_corrector=True ONLY while leaving use_corrector=False bit-exact
+    with torch.no_grad():
+        for name, p in adapter.corrector.trainable_parameters().items():
+            if "text_" in name and ".lora_b." in name:
+                p.fill_(0.25)
+        v_base_after = adapter.predict_v_clean(z1, 0.10, pos_c, use_corrector=False)
+        v_corr_after = adapter.predict_v_clean(z1, 0.10, pos_c, use_corrector=True)
+    assert torch.equal(v_base_after, v_base), "Text-KV adapter must not contaminate use_corrector=False"
+    assert not torch.allclose(v_corr_after, v_base, atol=1e-5)
+
+    # 6. BagelSelfObserver single-image audit and two-image Keep-Best (official Bagel.chat() turn order, ZERO pre-ViT text turns)
     self_obs = BagelSelfObserver(adapter)
     policy = ReflectionPolicy(ReflectionPolicyConfig(confidence_threshold=0.75, compact_schema=True))
     dummy_model._chat_log.clear()
@@ -1540,8 +1601,10 @@ def test_bagel_adapter_mot_isolation_renorm_batched_tau_checkpointing_and_self_o
     dummy_model._chat_log.clear()
     judge = policy.choose_better(self_obs, Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32)), "Two red apples")
     assert judge.winner == "B" and judge.rolled_back is False
-    assert any("Image A:" in s for s in dummy_model._chat_log)
-    assert any("Image B:" in s for s in dummy_model._chat_log)
+    assert len(dummy_model._chat_log) == 3
+    assert dummy_model._chat_log[0] == "<vit:1>"
+    assert dummy_model._chat_log[1] == "<vit:1>"
+    assert "Image A" in dummy_model._chat_log[2] and "Image B" in dummy_model._chat_log[2]
 
 
 def test_u15_adapter_mot_isolation_batched_per_sample_tau_checkpointing_and_self_observer():
@@ -1803,6 +1866,9 @@ def test_u15_adapter_mot_isolation_batched_per_sample_tau_checkpointing_and_self
             use_rslora=True,
             layer_scope="no_tail2",
             include_ff=True,
+            enable_text_kv_adapter=True,
+            text_kv_rank=4,
+            text_kv_alpha=8.0,
             activation_checkpointing=True,
         ),
         u15_mods=mods,
@@ -1816,12 +1882,15 @@ def test_u15_adapter_mot_isolation_batched_per_sample_tau_checkpointing_and_self
     assert len(grid) == 51 and grid[0] == pytest.approx(0.0) and grid[-1] == pytest.approx(1.0)
     assert sum(1 for p in grid if 0.06 <= p <= 0.16) >= 8
 
-    # 2. MoT GEN-only no_tail2 isolation: 2 active layers * 7 linears = 14 wrapped; UND + layers.2..3 frozen
+    # 2. MoT GEN-only no_tail2 isolation: 2 active layers * 7 linears = 14 wrapped + 4 text-KV adapters; UND + layers.2..3 frozen
     assert adapter.corrector is not None
     assert adapter.corrector.telemetry["num_wrapped_linears"] == 14
+    assert adapter.corrector.telemetry["num_text_kv_adapters"] == 4
     for name in adapter.corrector.wrapped:
         assert name.startswith(("layers.0.", "layers.1.")), f"Unexpected layer wrapped: {name}"
         assert "_mot_gen" in name, f"UND linear accidentally wrapped: {name}"
+    for name in adapter.corrector.kv_adapters:
+        assert name.startswith(("layers.0.", "layers.1.")), f"Unexpected KV layer wrapped: {name}"
 
     # 3. Zero-init identity
     pos_c = adapter.encode_prompt("Two red apples on a wooden table")
@@ -1854,10 +1923,34 @@ def test_u15_adapter_mot_isolation_batched_per_sample_tau_checkpointing_and_self
         for name, p in adapter.corrector.trainable_parameters().items()
         if ".lora_b." in name
     ]
-    assert len(b_grads) == 14 and all(g > 0.0 for g in b_grads)
+    assert len(b_grads) == 14 + 4 and all(g > 0.0 for g in b_grads)
     for layer in dummy_model.language_model.model.layers:
         assert layer.self_attn.q_proj.weight.grad is None
+        assert layer.self_attn.k_proj.weight.grad is None
+        assert layer.self_attn.v_proj.weight.grad is None
         assert layer.mlp.gate_proj.weight.grad is None
+
+    # 5b. Non-zero Text-KV weights alter use_corrector=True ONLY while leaving use_corrector=False bit-exact
+    with torch.no_grad():
+        for name, p in adapter.corrector.trainable_parameters().items():
+            if "text_" in name and ".lora_b." in name:
+                p.fill_(0.25)
+        x_base_after = adapter.predict_clean(z1, 0.10, pos_c, use_corrector=False)
+        x_corr_after = adapter.predict_clean(z1, 0.10, pos_c, use_corrector=True)
+    assert torch.equal(x_base_after, x_base), "U1.5 Text-KV adapter must not contaminate use_corrector=False"
+    assert not torch.allclose(x_corr_after, x_base, atol=1e-5)
+
+    # 5c. Save/load strict round-trip includes Text-KV parameters cleanly
+    saved_sd = adapter.corrector.state_dict_trainable()
+    assert any("text_k_adapter.lora_b." in k for k in saved_sd)
+    assert any("text_v_adapter.lora_b." in k for k in saved_sd)
+    with torch.no_grad():
+        for p in adapter.corrector.trainable_parameters().values():
+            p.zero_()
+    adapter.corrector.load_state_dict_trainable(saved_sd, strict=True)
+    with torch.no_grad():
+        x_reloaded = adapter.predict_clean(z1, 0.10, pos_c, use_corrector=True)
+    assert torch.allclose(x_reloaded, x_corr_after, atol=1e-6)
 
     # 6. Training offload / Self-Observer restore & U15SelfObserver single-image + two-image Keep-Best
     adapter.offload_unused_for_training()

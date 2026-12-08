@@ -14,6 +14,68 @@ from .contracts import EditAction, ObserverBackend, PairwiseJudgeDecision, Refle
 
 VALID_EDIT_ACTIONS: frozenset[str] = frozenset({"none", "add", "remove", "attr", "move", "other"})
 
+ACTION_SYNONYMS: dict[str, EditAction] = {
+    "none": "none",
+    "keep": "none",
+    "ok": "none",
+    "match": "none",
+    "noop": "none",
+    "no_op": "none",
+    "no-op": "none",
+    "satisfied": "none",
+    "unchanged": "none",
+    "add": "add",
+    "insert": "add",
+    "create": "add",
+    "place": "add",
+    "put": "add",
+    "append": "add",
+    "include": "add",
+    "draw": "add",
+    "count_add": "add",
+    "increase": "add",
+    "remove": "remove",
+    "delete": "remove",
+    "erase": "remove",
+    "drop": "remove",
+    "omit": "remove",
+    "clear": "remove",
+    "eliminate": "remove",
+    "count_remove": "remove",
+    "decrease": "remove",
+    "reduce": "remove",
+    "move": "move",
+    "relocate": "move",
+    "reposition": "move",
+    "shift": "move",
+    "swap": "move",
+    "rearrange": "move",
+    "position": "move",
+    "spatial": "move",
+    "align": "move",
+    "attr": "attr",
+    "attribute": "attr",
+    "recolor": "attr",
+    "color": "attr",
+    "colour": "attr",
+    "modify": "attr",
+    "change": "attr",
+    "replace": "attr",
+    "edit": "attr",
+    "adjust": "attr",
+    "update": "attr",
+    "style": "attr",
+    "material": "attr",
+    "size": "attr",
+    "resize": "attr",
+    "transform": "attr",
+    "fix": "attr",
+    "correct": "attr",
+    "other": "other",
+}
+
+CONFIDENCE_KEYS: tuple[str, ...] = ("verdict_conf", "audit_conf", "confidence", "conf")
+
 
 STRUCTURED_AUDIT_SYSTEM = (
     "You are a strict visual auditor for text-to-image generation. "
@@ -34,11 +96,12 @@ STRUCTURED_AUDIT_TEMPLATE = (
     '  "action": "<none | add | remove | attr | move | other>",\n'
     '  "instruction": "<one concise single-action edit instruction or empty string if match is true>",\n'
     '  "target_rewrite": "<clean declarative target prompt describing the desired image>",\n'
-    '  "confidence": <float in 0.0..1.0>\n'
+    '  "verdict_conf": <float in 0.0..1.0>\n'
     "}}\n\n"
     "Rules:\n"
     "- Keep the edit instruction concise and atomic (one concrete visual correction).\n"
-    "- If the image already satisfies all constraints (even if rough/early preview), set match=true, action='none', instruction=''."
+    "- If the image already satisfies all constraints (even if rough/early preview), set match=true, action='none', instruction=''.\n"
+    "- `verdict_conf` is your CERTAINTY in your audit verdict (output 0.9-1.0 when a prompt constraint is clearly violated OR clearly satisfied; output 0.5-0.7 ONLY if the preview is too blurry/ambiguous to judge). NEVER output image-prompt match score or partial object-match fraction (do NOT output 0.0 or 0.5 just because objects are missing or wrong)."
 )
 
 COMPACT_AUDIT_TEMPLATE = (
@@ -47,16 +110,17 @@ COMPACT_AUDIT_TEMPLATE = (
     "Do NOT invent unrequested details or nitpick rough early-preview textures/spelling unless the prompt explicitly specifies text.\n"
     "Return ONLY minified JSON (no extra prose) with these exact keys:\n"
     '{{"counts":{{"<obj>":<int>}},'
-    '"issue":"<one short concrete discrepancy vs prompt; empty if match>",'
+    '"issue":"<short discrepancy vs prompt, <=12 words; empty if match>",'
     '"match":<true|false>,'
     '"action":"<none|add|remove|attr|move|other>",'
     '"instruction":"<one specific imperative specifying WHICH object and WHERE to place/move/edit it; empty if match>",'
     '"rewrite":"<clean declarative target prompt matching the original prompt; empty if match>",'
-    '"conf":<float 0..1>}}\n'
+    '"verdict_conf":<float 0..1>}}\n'
     "Rules:\n"
     "- If all prompt constraints are already satisfied (even if rough/noisy preview), set issue='', match=true, action='none', instruction='', rewrite=''.\n"
     "- Never output a no-op edit (e.g. changing X to X) or invent attributes not in the target prompt.\n"
-    "- For add/move/remove/attr, explicitly anchor WHICH object and WHERE (e.g. 'Add one red apple to the right of the bowl', 'Move the dog above the bench', 'Remove the extra wine glass on the left', 'Recolor the ceramic cup on the right from blue to yellow')."
+    "- For add/move/remove/attr, explicitly anchor WHICH object and WHERE (e.g. 'Add one red apple to the right of the bowl', 'Move the dog above the bench', 'Remove the extra wine glass on the left', 'Recolor the ceramic cup on the right from blue to yellow').\n"
+    "- `verdict_conf` is your CERTAINTY in your audit verdict: output 0.9-1.0 whenever a prompt mismatch is clearly visible OR when the image clearly matches; output 0.5-0.7 ONLY if the preview is too blurry/ambiguous to judge. NEVER output image-prompt match ratio or object-match fraction (for example, do NOT output 0.0 or 0.5 just because objects are missing or wrong)."
 )
 
 STATEFUL_HISTORY_BLOCK = (
@@ -98,38 +162,78 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
-    try:
-        obj = json.loads(cleaned)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:
-        pass
+
+    candidates: list[str] = [cleaned]
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if 0 <= start < end:
+        sub = cleaned[start : end + 1]
+        if sub != cleaned:
+            candidates.append(sub)
+
+    for cand in candidates:
         try:
-            obj = json.loads(cleaned[start : end + 1])
+            obj = json.loads(cand)
             if isinstance(obj, dict):
                 return obj
         except Exception:
             pass
+        # Repair common BPE double-brace typo right after nested `"counts":{...}},"` (e.g. Qwen3/U1.5)
+        repaired = re.sub(r'("counts"\s*:\s*\{[^{}]*\})\s*\}\s*,', r"\1,", cand)
+        if repaired != cand:
+            try:
+                obj = json.loads(repaired)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
     return None
 
 
+def normalize_declared_action(raw_action: Any) -> EditAction | None:
+    """Normalize canonical edit actions and common VLM synonyms (rejecting unknown strings)."""
+    if not isinstance(raw_action, str):
+        return None
+    key = raw_action.strip().lower().replace(" ", "_")
+    return ACTION_SYNONYMS.get(key)
+
+
+def _extract_confidence(parsed: dict[str, Any]) -> float | None:
+    """Extract verdict certainty from new/legacy confidence keys (`verdict_conf`, `audit_conf`, `confidence`, `conf`)."""
+    raw_conf: Any = None
+    found = False
+    for key in CONFIDENCE_KEYS:
+        if key in parsed:
+            raw_conf = parsed[key]
+            found = True
+            break
+    if not found or isinstance(raw_conf, bool):
+        return None
+    if isinstance(raw_conf, (int, float)):
+        val = float(raw_conf)
+    elif isinstance(raw_conf, str) and re.fullmatch(r"\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*", raw_conf):
+        val = float(raw_conf)
+    else:
+        return None
+    if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+        return None
+    return val
+
+
 def classify_action(instruction: str, declared: str | None = None) -> EditAction:
-    valid = {"none", "add", "remove", "attr", "move", "other"}
-    if declared and declared.strip().lower() in valid and declared.strip().lower() != "other":
-        return declared.strip().lower()  # type: ignore[return-value]
+    norm = normalize_declared_action(declared) if declared else None
+    if norm is not None and norm != "other":
+        return norm
     low = " ".join(str(instruction or "").split()).lower()
     if not low:
         return "none"
-    if low.startswith("add "):
+    if low.startswith(("add ", "insert ", "place ", "put ", "create ")):
         return "add"
-    if low.startswith("remove "):
+    if low.startswith(("remove ", "delete ", "erase ")):
         return "remove"
-    if low.startswith(("move ", "relocate ", "reposition ", "swap ", "rearrange ")):
+    if low.startswith(("move ", "relocate ", "reposition ", "swap ", "rearrange ", "shift ")):
         return "move"
-    if low.startswith(("change ", "replace ", "recolor ", "make ")):
+    if low.startswith(("change ", "replace ", "recolor ", "make ", "modify ", "adjust ")):
         return "attr"
     return "other"
 
@@ -222,8 +326,8 @@ class ReflectionPolicy:
                 raw=raw_payload,
             )
 
-        raw_action = parsed.get("action")
-        if not isinstance(raw_action, str) or raw_action.strip().lower() not in VALID_EDIT_ACTIONS:
+        declared_action = normalize_declared_action(parsed.get("action"))
+        if declared_action is None:
             return ReflectionDecision(
                 outcome="gated_noop",
                 action="none",
@@ -232,21 +336,9 @@ class ReflectionPolicy:
                 observed_summary=obs_summary,
                 raw=raw_payload,
             )
-        declared_action = raw_action.strip().lower()
 
-        has_conf = ("confidence" in parsed) or ("conf" in parsed)
-        raw_conf = parsed["confidence"] if "confidence" in parsed else parsed.get("conf")
-        if not has_conf or isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
-            return ReflectionDecision(
-                outcome="gated_noop",
-                action="none",
-                confidence=0.0,
-                gated_by="invalid_confidence",
-                observed_summary=obs_summary,
-                raw=raw_payload,
-            )
-        confidence = float(raw_conf)
-        if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+        confidence = _extract_confidence(parsed)
+        if confidence is None:
             return ReflectionDecision(
                 outcome="gated_noop",
                 action="none",

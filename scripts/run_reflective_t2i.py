@@ -283,6 +283,7 @@ def cmd_probe_progress(args):
         prompts,
         candidate_progress=candidates,
         guidance_scale=float(cfg["generator"].get("guidance_scale", 4.0)),
+        cfg_interval=tuple(float(v) for v in cfg["generator"].get("cfg_interval", (0.0, 0.80))),
         lookahead_steps=int(cfg["reflection"].get("lookahead_steps", 3)),
         seed=int(args.seed),
         out_dir=args.out,

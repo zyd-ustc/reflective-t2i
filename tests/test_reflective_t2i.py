@@ -932,11 +932,12 @@ def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
         "rewind_non_move_prob",
         "loss_mode",
     }
-    expected_windows = {
-        "z_image.json": (0.24, 0.06, 0.16, False),
-        "sd35.json": (0.24, 0.06, 0.16, False),
-        "bagel.json": (0.24, 0.04, 0.20, True),
-        "sensenova_u15.json": (0.34, 0.04, 0.24, True),
+    expected_specs = {
+        # (read, rew, stop, scope, alpha, ef, kv_rank, kv_alpha, max_steps, rollout_p, rollout_k, drop)
+        "z_image.json": (0.24, 0.06, 0.16, "no_tail2", 32.0, 1.0, None, None, 5000, 0.20, 3, 0.10),
+        "sd35.json": (0.24, 0.06, 0.16, "no_tail2", 32.0, 1.0, None, None, 5000, 0.20, 3, 0.10),
+        "bagel.json": (0.30, 0.04, 0.16, "no_tail4", 32.0, 0.6, 64, 16.0, 7500, 0.30, 4, 0.15),
+        "sensenova_u15.json": (0.34, 0.04, 0.16, "no_tail4", 24.0, 0.6, 32, 8.0, 7500, 0.30, 4, 0.15),
     }
     for fname, adapter_name in (
         ("z_image.json", "z_image_s3dit"),
@@ -948,7 +949,20 @@ def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
         all_keys = set(cfg["reflection"]) | set(cfg["corrector"]) | set(cfg["training"])
         assert not (all_keys & forbidden_keys), f"Dead keys in {fname}: {all_keys & forbidden_keys}"
 
-        exp_read, exp_rew, exp_stop, exp_kv = expected_windows[fname]
+        (
+            exp_read,
+            exp_rew,
+            exp_stop,
+            exp_scope,
+            exp_alpha,
+            exp_ef,
+            exp_kv_r,
+            exp_kv_a,
+            exp_steps,
+            exp_rp,
+            exp_rk,
+            exp_drop,
+        ) = expected_specs[fname]
         assert cfg["protocol"] == "reflective_t2i_v1"
         assert cfg["generator"]["adapter"] == adapter_name
         assert cfg["observer"]["max_new_tokens"] == 192
@@ -967,18 +981,18 @@ def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
         ccfg = cfg["corrector"]
         assert ccfg["mode"] == "lora"
         assert ccfg["rank"] == 96
-        assert ccfg["alpha"] == pytest.approx(32.0)
+        assert ccfg["alpha"] == pytest.approx(exp_alpha)
         assert ccfg["use_rslora"] is True
-        assert ccfg["layer_scope"] == "no_tail2"
+        assert ccfg["layer_scope"] == exp_scope
         assert ccfg["edit_cfg_scale"] == pytest.approx(1.45)
         assert ccfg["edit_cfg_mode"] == "base_anchor"
-        assert ccfg["edit_cfg_early_frac"] == pytest.approx(1.0)
+        assert ccfg["edit_cfg_early_frac"] == pytest.approx(exp_ef)
         assert ccfg["trust_region_rho"] == pytest.approx(1.3)
         assert ccfg["condition_mode"] == "native_prompt_plus_feedback"
-        if exp_kv:
+        if exp_kv_r is not None:
             assert ccfg["enable_text_kv_adapter"] is True
-            assert ccfg["text_kv_rank"] == 64
-            assert ccfg["text_kv_alpha"] == pytest.approx(16.0)
+            assert ccfg["text_kv_rank"] == exp_kv_r
+            assert ccfg["text_kv_alpha"] == pytest.approx(exp_kv_a)
 
         tcfg = cfg["training"]
         assert tcfg["fixed_start_progress"] == pytest.approx(exp_rew)
@@ -986,8 +1000,10 @@ def test_canonical_v41_configs_are_sole_configs_with_zero_dead_keys():
         assert tcfg["micro_batch_size"] == 2
         assert tcfg["grad_accum"] == 2
         assert tcfg["global_batch"] == 256
-        assert tcfg["max_steps"] == 5000
-        assert tcfg["rollout_prob"] == pytest.approx(0.20)
+        assert tcfg["max_steps"] == exp_steps
+        assert tcfg["rollout_prob"] == pytest.approx(exp_rp)
+        assert tcfg["rollout_max_steps"] == exp_rk
+        assert tcfg["edit_prompt_dropout"] == pytest.approx(exp_drop)
         assert tcfg["rollout_warmup_steps"] == 600
         assert tcfg["rollout_use_native_grid"] is True
         assert tcfg["filter_style"] is True
@@ -2012,4 +2028,52 @@ def test_bench_scripted_observer_r2_skips_inline_keep_best():
         assert len(res.decisions) == 2
         assert res.telemetry["keep_best_judgments"] == []
         assert res.telemetry["rolled_back_rounds"] == []
+
+
+def test_no_tail_k_layer_scope_and_v43_policy_guards():
+    from qwen_latent_cot.reflective_t2i.core.reflection_policy import sanitize_target_rewrite
+
+    # 1. Generic no_tail<K> scope resolution
+    assert resolve_layer_indices(28, "no_tail4") == set(range(24))
+    assert resolve_layer_indices(42, "no_tail4") == set(range(38))
+    assert resolve_layer_indices(6, "no_tail4") == {0, 1}
+    assert resolve_layer_indices(4, "no_tail4") == {0, 1, 2, 3}
+
+    # 2. Target rewrite fidelity guard rejects corrupted counts, dropped spatial relations & text hallucinations
+    assert sanitize_target_rewrite("a photo of four books", "a photo of three books") == "a photo of four books"
+    assert sanitize_target_rewrite("a photo of a boat", "a photo of a boat with text on it") == "a photo of a boat"
+    assert (
+        sanitize_target_rewrite("a photo of an orange left of a carrot", "a photo of an orange right of a carrot")
+        == "a photo of an orange left of a carrot"
+    )
+    assert (
+        sanitize_target_rewrite("a photo of a sign with text Hello", "a photo of a sign with text Hello clearly visible")
+        == "a photo of a sign with text Hello clearly visible"
+    )
+    assert (
+        sanitize_target_rewrite("a photo of two red apples", "a crisp photo of two red apples on a wooden table")
+        == "a crisp photo of two red apples on a wooden table"
+    )
+
+    # 3. Non-visual meta-instruction hallucination gated safely to noop
+    class _MetaObs:
+        def query_image(self, *args, **kwargs):
+            return json.dumps(
+                {
+                    "counts": {"cup": 3},
+                    "issue": "Three cups are present, but prompt specifies three cups.",
+                    "match": False,
+                    "action": "other",
+                    "instruction": "Provide a clear and specific prompt that matches the image.",
+                    "rewrite": "a photo of three cups",
+                    "verdict_conf": 0.9,
+                }
+            )
+
+    policy = ReflectionPolicy(ReflectionPolicyConfig(confidence_threshold=0.75, compact_schema=True))
+    dec = policy.reflect(_MetaObs(), Image.new("RGB", (32, 32)), "a photo of three cups")
+    assert dec.outcome == "gated_noop"
+    assert dec.gated_by == "non_visual_instruction"
+    assert dec.action == "none"
+
 

@@ -107,7 +107,7 @@ STRUCTURED_AUDIT_TEMPLATE = (
 COMPACT_AUDIT_TEMPLATE = (
     "Target prompt: {prompt}\n\n"
     "Check ONLY explicit constraints stated in the target prompt (objects, exact counts, colors/attributes, relative positions). "
-    "Do NOT invent unrequested details or nitpick rough early-preview textures/spelling unless the prompt explicitly specifies text.\n"
+    "Do NOT invent unrequested details, text, or backgrounds, and do NOT nitpick rough early-preview textures.\n"
     "Return ONLY minified JSON (no extra prose) with these exact keys:\n"
     '{{"counts":{{"<obj>":<int>}},'
     '"issue":"<short discrepancy vs prompt, <=12 words; empty if match>",'
@@ -238,6 +238,109 @@ def classify_action(instruction: str, declared: str | None = None) -> EditAction
     return "other"
 
 
+_COUNT_WORD_MAP: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+
+_SPATIAL_PHRASES: tuple[str, ...] = (
+    "left of",
+    "right of",
+    "above",
+    "below",
+    "on top of",
+    "underneath",
+    "behind",
+    "in front of",
+)
+
+_TEXT_HALLUCINATION_RE = re.compile(
+    r"\b(?:with\s+text|text\s+on|bearing\s+text|labeled\s+with\s+text)\b",
+    flags=re.I,
+)
+
+_TEXT_PROMPT_RE = re.compile(
+    r"\b(?:text|word|words|letter|letters|sign|label|caption|title|logo|written|says|saying|quote|number|numbers)\b",
+    flags=re.I,
+)
+
+_NON_VISUAL_META_PREFIX_RE = re.compile(
+    r"^(?:provide|clarify|specify|write|give|supply|describe|ensure|make\s+sure)\b",
+    flags=re.I,
+)
+
+_VISUAL_EDIT_VERB_RE = re.compile(
+    r"\b(?:add|insert|place|put|draw|remove|delete|erase|move|shift|swap|reposition|relocate|"
+    r"recolor|change|replace|make|paint|color|turn|resize|enlarge|shrink|rotate|flip)\b",
+    flags=re.I,
+)
+
+
+def _extract_cardinals(text: str) -> set[int]:
+    found: set[int] = set()
+    low = text.lower()
+    for word, val in _COUNT_WORD_MAP.items():
+        if re.search(rf"\b{word}\b", low):
+            found.add(val)
+    for m in re.finditer(r"\b([2-9]|10)\b", low):
+        found.add(int(m.group(1)))
+    return found
+
+
+def sanitize_target_rewrite(original_prompt: str, candidate_rewrite: str | None) -> str:
+    """Fall back to `original_prompt` if a self-observer rewrite drops or corrupts explicit constraints."""
+    orig = " ".join(str(original_prompt or "").split()).strip()
+    cand = " ".join(str(candidate_rewrite or "").split()).strip()
+    if not orig:
+        return cand
+    if not cand or cand.lower() == orig.lower():
+        return orig
+    if len(cand) < max(6, int(0.5 * len(orig))):
+        return orig
+    orig_low = orig.lower()
+    cand_low = cand.lower()
+
+    # Block hallucinated "with text / text on ..." injected when original prompt never mentions text
+    if not _TEXT_PROMPT_RE.search(orig_low) and _TEXT_HALLUCINATION_RE.search(cand_low):
+        return orig
+
+    # Block dropped/altered explicit cardinal counts (e.g. "four books" -> "three books")
+    orig_nums = _extract_cardinals(orig_low)
+    if orig_nums:
+        cand_nums = _extract_cardinals(cand_low)
+        if not orig_nums.issubset(cand_nums):
+            return orig
+
+    # Block dropped/reversed explicit spatial relations (e.g. "left of" removed or flipped)
+    for phrase in _SPATIAL_PHRASES:
+        if re.search(rf"\b{re.escape(phrase)}\b", orig_low):
+            if not re.search(rf"\b{re.escape(phrase)}\b", cand_low):
+                return orig
+    return cand
+
+
+def _is_non_visual_meta_instruction(action: EditAction, instruction: str) -> bool:
+    """Detect meta/prompt-feedback hallucinations (e.g. 'Provide a clear and specific prompt...')."""
+    if action != "other":
+        return False
+    low = " ".join(str(instruction or "").split()).strip().lower()
+    if not low:
+        return True
+    if _VISUAL_EDIT_VERB_RE.search(low):
+        return False
+    if _NON_VISUAL_META_PREFIX_RE.match(low) or re.search(r"\b(?:prompt|caption|description|instruction)\b", low):
+        return True
+    return False
+
+
 def compile_concise_imperative(instruction: str) -> str:
     """Normalize an edit instruction while preserving compound clauses and decimals."""
     text = " ".join(str(instruction or "").split()).strip()
@@ -359,9 +462,8 @@ class ReflectionPolicy:
                 raw=raw_payload,
             )
         instruction = " ".join((raw_instr or "").split()).strip()
-        target_rewrite = " ".join(
-            str(parsed.get("target_rewrite") or parsed.get("rewrite") or original_prompt).split()
-        ).strip()
+        raw_rewrite = parsed.get("target_rewrite") or parsed.get("rewrite") or original_prompt
+        target_rewrite = sanitize_target_rewrite(original_prompt, str(raw_rewrite))
 
         if raw_match is True:
             return ReflectionDecision(
@@ -399,6 +501,18 @@ class ReflectionPolicy:
             )
 
         action = classify_action(instruction, declared_action)
+        if _is_non_visual_meta_instruction(action, instruction):
+            return ReflectionDecision(
+                outcome="gated_noop",
+                action="none",
+                instruction="",
+                target_rewrite=target_rewrite,
+                confidence=confidence,
+                gated_by="non_visual_instruction",
+                gated_instruction=instruction,
+                observed_summary=obs_summary,
+                raw=raw_payload,
+            )
         decision = ReflectionDecision(
             outcome="edit",
             action=action,

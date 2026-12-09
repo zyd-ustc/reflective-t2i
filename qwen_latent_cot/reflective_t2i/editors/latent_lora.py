@@ -153,7 +153,7 @@ class SwitchableKVResidual(nn.Module):
 
 
 def resolve_layer_indices(num_layers: int, scope: str | Sequence[int]) -> set[int]:
-    """Resolve ``'all'``, ``'no_tail2'``, ``'interior'``, ``'middle_third'``, ``'upper_half'``, or explicit index list."""
+    """Resolve ``'all'``, ``'no_tail2'``, ``'no_tail4'`` (any ``'no_tail<K>'``), ``'interior'``, ``'middle_third'``, ``'upper_half'``, or explicit index list."""
     if num_layers <= 0:
         return set()
     if not isinstance(scope, str):
@@ -161,8 +161,10 @@ def resolve_layer_indices(num_layers: int, scope: str | Sequence[int]) -> set[in
     key = scope.strip().lower()
     if key == "all":
         return set(range(num_layers))
-    if key == "no_tail2":
-        tail_freeze = 2 if num_layers >= 4 else 0
+    m_tail = re.fullmatch(r"no_tail(\d+)", key)
+    if m_tail:
+        k = int(m_tail.group(1))
+        tail_freeze = k if num_layers >= (k + 2) else 0
         return set(range(max(1, num_layers - tail_freeze)))
     if key == "interior":
         margin = max(1, num_layers // 10) if num_layers >= 4 else 0

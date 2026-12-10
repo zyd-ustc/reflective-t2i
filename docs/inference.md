@@ -36,10 +36,10 @@ Prompt, 初始噪声 z₀
 1. **高信噪比前瞻观测（**`read_progress = 0.24`**,** `lookahead_steps = 3`**）**：
    - 在 Z-Image 的 `shift = 6.0` 时间调度下，`p_0 = 0.24` 对应第 `20 / 30` 步（前缀消耗 `40 NFE`，占原生总 NFE 的 `65.6%`）。选择该观测点而非更早步数，是因为实测标定表明更早步数（如第 14 步）的前瞻草图误差大，会显著拉高 VLM 误报率；而在第 20 步执行 3 步前瞻（节点 `[0.24, 0.525, 0.81, 1.0]`，第 3 步位于 `cfg_interval = [0, 0.80]` 之外仅耗 1 NFE）既能获得清晰预览，又将第 1 步精确复用为原生下一网格节点 `z_{0.25}`。
    - **未触发快速退出**：若 VLM 判定已满足全部约束，管线直接从缓存状态 `z_{0.25}` 继续运行剩余 `10` 步原生去噪，仅额外付出 `+3 NFE`（`64` vs 原生 `61 NFE`），且成图与冻结原生基座一致。
-2. **结构化紧凑 VLM 视觉审校**：
-   - 使用冻结的 `Qwen3-VL-8B-Instruct`（`disable_thinking = true`, `max_new_tokens = 192`, 单卡实测 `1.30 s`）输出压缩 JSON：`counts`、`issue`、`match`、`action`、`instruction`、`rewrite`、`conf`。
-   - 仅核对原始提示词显式约束（物体、精确计数、颜色/属性、相对位置），禁止脑补未提及细节或空操作；强制 `instruction` 锚定具体对象（`WHICH`）与目标位置（`WHERE`）。
-   - 解析器执行严格 Schema 校验：字段类型非法、空指令或 `conf < 0.75` 均安全退化为 `gated_noop`。
+2. **结构化紧凑视觉审校（外置 VLM 或 MoT 零额外显存自反思）**：
+   - 冻结 DiT（`Z-Image`、`SD3.5-Large`）使用冻结的 `Qwen3-VL-8B-Instruct`（支持 `openai_vlm` HTTP 或同卡 `local_hf`）；统一多模态 MoT（`BAGEL-7B-MoT`、`SenseNova-U1.5-8B-MoT`）直接复用自身冻结理解支路（`bagel_self` / `u15_self`，**额外显存 `0 GB`**）。
+   - 统一关闭思维链（`disable_thinking = true`, `max_new_tokens = 192`, `temperature = 0.0`），输出压缩 JSON：`counts`、`issue`、`match`、`action`、`instruction`、`rewrite`、`verdict_conf`（明确定义为“裁决确信度”，禁止输出图文匹配比例；解析器同时兼容旧键名 `conf` / `confidence` 及动作同义词）。
+   - 仅核对原始提示词显式约束（物体、精确计数、颜色/属性、相对位置），强制 `instruction` 锚定具体对象（`WHICH`）与目标位置（`WHERE`）；并叠加三重防幻觉守卫：严格 Schema 校验（`verdict_conf < 0.75` 退化为 `gated_noop`）、非视觉元指令拦截（`non_visual_instruction`）与目标改写保真校验（`sanitize_target_rewrite`，防止改写篡改数量词、空间方位或凭空塞入文字）。
 3. **观测-编辑噪级解耦与状态转移（**`0.24 → 0.06 → 0.16 → 1.00`**）**：
    - **保方差流形浅回退（**`0.24 → 0.06`**）**：通过保方差混合 $z_{0.06} = \alpha z_{0.24} + \beta \xi$（$\alpha = 0.06 / 0.24 = 0.25$, $\beta = \sqrt{0.94^2 - (0.25 \times 0.76)^2} \approx 0.9206$）将潜变量平滑回退至高可塑性低噪级流形，在赋予足够结构修改空间的同时，实测在 812 条触发样本上仍保持显著高于全轨迹重采样的构图相关性（`Layout16 = 0.791 vs 0.219`, `DINOv3 = 0.859 vs 0.775`）。
    - **早期单斜率** `Flow Bridge`**（**`[0.06, 0.16]`**）**：开启 `LoRA`，在原生调度网格的 `8` **个子步**（`[0.06, 0.0667, 0.0769, 0.0880, 0.1000, 0.1130, 0.1273, 0.1429, 0.16]`）上以联合条件 `Prompt: <rewrite>\nEdit request: <instruction>` 执行欧拉积分，并采用基于冻结原基座锚点的编辑引导（`edit_cfg_scale = 1.45, edit_cfg_mode = "base_anchor"`）与全局 RMS 置信域截断（`trust_region_rho = 1.3`）：
@@ -49,10 +49,10 @@ Prompt, 初始噪声 z₀
 
      可选低模糊工作点设置 `edit_cfg_early_frac = 0.6`（仅在前 60% 桥步开启双前向引导，减少 3 NFE 并进一步降低模糊率）。
    - **原生冻结尾部（**`0.16 → 1.00`**）**：在 `p_stop = 0.16` 处彻底关闭 `LoRA`，交由冻结基座在 `rewrite` 引导下完成 `14` **步**原生去噪（SD3.5 为 `26` **步**），生成自然的图像纹理。
-4. **Round-2 细化、新鲜噪声重投影与保守两两择优**：
-   - **有状态** `≤ 16` **词中性复核（**`stateful_r2 = true`**）**：将 Round-1 已执行指令注入复核上下文，要求 VLM 先中性检验当前成图是否已达标；若同一缺陷仍存在，则禁止原样复读，而是结合当前画面具体空位或目标特征生成一条 `≤ 16` **词**的细化单句祈使指令。
-   - **新鲜噪声重投影**：若 Round-2 触发，将 Round-1 干净潜变量 $x_1^{(1)}$ 与独立新采样的单位方差高斯噪声 $\epsilon_{\text{fresh}} \sim \mathcal{N}(0, I)$ 重新混合至 $z_{0.24}^{(2)} = 0.24x_1^{(1)} + 0.76\epsilon_{\text{fresh}}$（绝不复用过时且方差坍缩的 Round-0 噪声锚点，彻底杜绝 Round-0 鬼影回流），随后重复步骤 3。
-   - **保守两两择优（**`keep_best_mode = "r2_only"`**）**：当且仅当 Round-2 实际执行时，用冻结 `Qwen3-VL-8B-Instruct` 对 `(Image A = R1, Image B = R2)` 执行单次短输出对比（`max_new_tokens = 48`，单卡 `0.96 s`），优先比对提示词约束满足度、次要比对自然画质；若胜者为 `A` 或 JSON 解析失败，均**保守回退保留** `R1`，避免无意义损耗。
+4. **多轮细化（1–4 轮 Anytime Monotonicity）、新鲜噪声重投影与保守两两择优**：
+   - **有状态 `≤ 16` 词中性复核（`stateful_r2 = true`）**：将已执行的历史指令注入后续轮次复核上下文，要求审校器先中性检验当前最优图是否达标；若同一缺陷仍存在，禁止原样复读，而是结合当前画面具体空位或特征生成 `≤ 16` 词的细化祈使指令。
+   - **新鲜噪声重投影**：若第 $k \ge 2$ 轮触发，将当前最优干净状态 $x_1^{(k-1)}$ 与独立新采样的单位方差高斯噪声 $\epsilon_{\text{fresh}} \sim \mathcal{N}(0, I)$ 重新混合至 $z_{p_0}^{(k)} = p_0 x_1^{(k-1)} + (1 - p_0)\sigma\epsilon_{\text{fresh}}$（杜绝 Round-0 鬼影回流），随后重复步骤 3。
+   - **保守两两择优（`Keep-Best`）与连续回滚早停**：使用同一审校器对 `(Image A = 当前最优图, Image B = 本轮候选图)` 执行单次短输出对比（`max_new_tokens = 48`），胜者为 `A` 或解析失败均**保守回退保留 `A`**；默认配置中 DiT 使用 `keep_best_mode = "r2_only"`，高触发 MoT 自反思评测推荐同时开启 R1 Keep-Best（`r1_and_r2` / `--kb-r1`）。在 1–4 轮全量评测（[eval_geneval_4rounds.py](../scripts/eval_geneval_4rounds.py)）中启用 `max_consecutive_rollbacks = 2`（连续两轮回滚自动早停），保障每增加一轮的精确度单调不降且不浪费无效算力。
 
 ---
 
@@ -72,12 +72,14 @@ Prompt, 初始噪声 z₀
 
 ---
 
-## 3. 默认推理参数
+## 3. 四模型默认推理参数
 
-| 生成基座 | 采样步数 / CFG | 观测进度 `p_0`（预览步数） | 状态转移窗口 `[p_rew, p_stop]`（桥步数） | `edit_cfg_scale` / `mode` / `rho` | 冻结尾部步数 | 次轮机制 |
-|---|---:|---|---:|---|---:|---|
-| **Z-Image Base 6B** | `30` / `4.0` | `0.24`（3 步复用预览） | `[0.06, 0.16]`（8 步） | `1.45` / `base_anchor` / `1.3` | `14` | `stateful_r2 = true` (`≤ 16w`) + `keep_best_mode = "r2_only"` |
-| **SD3.5-Large 8B** | `40` / `4.5` | `0.24`（3 步复用预览） | `[0.06, 0.16]`（9 步） | `1.45` / `base_anchor` / `1.3` | `26` | `stateful_r2 = true` (`≤ 16w`) + `keep_best_mode = "r2_only"` |
+| 生成基座（版本） | 采样步数 / CFG / `cfg_interval` | 审校后端（额外显存） | 观测进度 `p_0`（3 步预览） | 桥窗口 `[p_rew, p_stop]`（桥步数） | `edit_cfg` / `early_frac` / `rho` | 冻结尾部步数 | 次轮与择优机制 |
+|---|---:|---|---:|---:|---|---:|---|
+| **Z-Image Base 6B** (`v4.1`) | `30` / `4.0` / `[0.0, 0.8]` | 外置 `Qwen3-VL-8B` (`~16.5 GB`) | `0.24`（第 20 步） | `[0.06, 0.16]`（8 步） | `1.45` / `1.0` / `1.3` | `14` | `stateful_r2` + `Keep-Best`（默认 `r2_only`） |
+| **SD3.5-Large 8B** (`v4.1`) | `40` / `4.5` / `[0.0, 0.8]` | 外置 `Qwen3-VL-8B` (`~16.5 GB`) | `0.24`（第 20 步） | `[0.06, 0.16]`（9 步） | `1.45` / `1.0` / `1.3` | `26` | `stateful_r2` + `Keep-Best`（默认 `r2_only`） |
+| **BAGEL-7B-MoT** (`v4.3`) | `50` / `4.0` / `[0.0, 0.6]` | 内置 `bagel_self` (**`0 GB`**) | `0.30`（第 27 步） | `[0.04, 0.16]`（12 步） | `1.45` / `0.6` / `1.3` | `31` | `stateful_r2` + `Keep-Best`（评测推荐 `--kb-r1`） |
+| **SenseNova-U1.5-8B** (`v4.3`) | `50` / `4.0` / `[0.0, 0.8]` | 内置 `u15_self` (**`0 GB`**) | `0.34`（第 31 步） | `[0.04, 0.16]`（12 步） | `1.45` / `0.6` / `1.3` | `32` | `stateful_r2` + `Keep-Best`（评测推荐 `--kb-r1`） |
 
 ---
 
@@ -95,11 +97,19 @@ python scripts/run_reflective_t2i.py infer \
   --prompt "a photo of three red apples to the left of a blue mug" \
   --seed 42 \
   --out ./outputs/demo
+# 3. 统一多模态单模型零额外显存自反思推理（无需外部 VLM 服务）
+python scripts/run_reflective_t2i.py infer \
+  --config configs/reflective_t2i/bagel.json \
+  --checkpoint ./outputs/bagel_v43/step_007500/corrector_ema.pt \
+  --keep-best-mode r1_and_r2 \
+  --prompt "a photo of three red apples to the left of a blue mug" \
+  --seed 42 \
+  --out ./outputs/demo_bagel
 ```
 
 常用命令行覆盖项：
 
-- `--edit-cfg-early-frac 0.6`：启用低模糊省算工作点（仅前 60% 桥步开启编辑引导）；
-- `--max-corrections 1`：仅执行单轮修正；
-- `--keep-best-mode r1_and_r2`：在 R1 与 R2 均启用保守择优（更高画质均值）；
+- `--edit-cfg-early-frac 0.6`：启用低模糊省算工作点（仅前 60% 桥步开启编辑引导；MoT `v4.3` 已设为默认）；
+- `--max-corrections 1..4`：设置反思轮数上限（默认 `2`；官方 GenEval 多轮评测使用 `eval_geneval_4rounds.py --max-rounds 4`）；
+- `--keep-best-mode r1_and_r2`：在 R1 与后续轮次均启用保守择优（MoT 自反思与严格单调 Anytime 评测推荐）；
 - `--arm A_native` / `--arm B_rewrite_resample`：运行同种子原生基线或独立新种子全轨迹重采样基线。

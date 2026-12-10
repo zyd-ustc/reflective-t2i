@@ -26,18 +26,24 @@ Reflective T2I 使用清洗后的成对图像编辑三元组 `(source_image, tar
 ### 1.2 画幅几何对齐与离线 `bf16` 潜变量预编码
 
 - **同视野缩放与边缘延拓**：配对源图与目标图保持一致长宽比，等比缩放至 `512 × 512`。非正方形画幅留白区采用边缘像素延拓（`mode = "edge"`）替代黑边填充，并记录有效区域掩码 `valid` 在损失计算中屏蔽填充区。
-- **离线 VAE 预编码（**`scripts/preencode_latents64.py`**）**：使用与在线推理完全一致的原生冻结 `AutoencoderKL` 将全部 `1,200,000` 对训练图像离线编码为 `[16, 64, 64] bfloat16` 潜变量分片（64 张 Ascend 910C 耗时 `12.4 min`，编码成功率 `1,200,000 / 1,200,000`，零长宽比/IO 丢弃）。训练时卸载 VAE 显存，64 卡吞吐达 `114.3 smp/s`。
+- **离线 VAE 预编码（`scripts/preencode_latents64.py`）**：对三个潜空间基座（`Z-Image`、`SD3.5-Large`、`BAGEL-7B-MoT`），分别使用与在线推理完全一致的原生冻结 VAE 将全部 `1,200,000` 对训练图像离线编码为 `[16, 64, 64] bfloat16` 潜变量分片（`preencoded_{zimage,sd35,bagel}_512`，64 张 Ascend 910C 约 `12.4 min`，零长宽比/IO 丢弃），训练时卸载 VAE（BAGEL 同步卸载 ViT）以提升吞吐；无 VAE 的像素空间基座 `SenseNova-U1.5-8B-MoT` 直接流式读取清洗后图像对（`preencoded_dir = null`）。
 
 ---
 
-## 2. 组合性评测基准与裁判协议
+## 2. 组合性评测基准与双裁判协议
 
-> **协议透明声明**：未安装在线 `mmdet` / Mask2Former / CLIP 依赖，本仓库在 `GenEval`、`GenEval++` 与 `GenEval2` 提示词集上使用固定提示模板的 VLM 评分协议（代码见 [t2i_protocols.py](../qwen_latent_cot/benchmarks/reference/t2i_protocols.py) 与 [scoring_sources](../qwen_latent_cot/benchmarks/reference/scoring_sources)），文中统一标注为 `GenEval-VLM`、`GenEval++-VLM` 与 `GenEval2-VLM`，**不宣称与官方 Mask2Former+CLIP 或 GPT-4o 指标数值等价**。为彻底消除“闭环审校器与评测裁判同源”的偏差，主榜评测全部采用**与闭环审校器（**`Qwen3-VL-8B-Instruct`**）独立异族的大参数裁判** `Qwen3.8-27B` 对所有对照臂统一打分，同时提供 `Qwen3-VL-8B-Instruct` 交叉复核。
+本仓库同时支持两套严格区分的评测协议：
 
-| 评测基准 | 提示词数量 | 考察维度 | 主要指标 |
+1. **官方 GenEval (`mmdet`) 标准化主榜协议（推荐，主论文统一评测）**：
+   - 使用与上游 `djghosh13/geneval` 比特级一致的离线 `mmdet 2.28.2`（Mask2Former Swin-S）+ OpenAI `ViT-L-14` 环境（`geneval-mmdet`），严格按官方标准在 `553` 条提示词上每条生成 `4` 张图（**`2,212` 图/臂**），通过 [eval_geneval_4rounds.py](../scripts/eval_geneval_4rounds.py) 与 [score_geneval_mmdet_mp.py](../scripts/score_geneval_mmdet_mp.py) 覆盖 1/2/3/4 轮反思、UMM 自反思基线与同步单卡速度审计（详见 [实验评测 §11](evaluation.md)）。
+2. **三基准独立异族 VLM 裁判协议（扩展高难组合性与盲审画质）**：
+   - 在 `GenEval`（`553`）、`GenEval++`（`280`）与 `GenEval2`（`800`）共 `1,633` 条提示词上使用固定提示模板的 VLM 评分协议（代码见 [t2i_protocols.py](../qwen_latent_cot/benchmarks/reference/t2i_protocols.py) 与 [scoring_sources](../qwen_latent_cot/benchmarks/reference/scoring_sources)），文中统一标注为 `GenEval-VLM`、`GenEval++-VLM` 与 `GenEval2-VLM`（**不与官方 Mask2Former+CLIP 指标混用**）。主榜全部采用**独立异族大参数裁判 `Qwen3.8-27B`** 统一打分，并提供 `Qwen3-VL-8B-Instruct` 交叉复核。
+
+| 评测基准 | 样本规模 | 裁判后端 | 考察维度与主要指标 |
 |---|---:|---|---|
-| **GenEval-VLM** | `553` | 单物体、双物体、计数、颜色、空间方位（`position`）、颜色属性绑定（`color_attr`） | 6 类宏平均准确率（Macro Acc） |
-| **GenEval++-VLM** | `280` | 7 类多属性、多物体与空间-数量复合约束 | 样本级精确通过率（Exact Acc） |
-| **GenEval2-VLM** | `800` | 高密度多约束组合场景（每条含 `1–5+` 个原子约束） | 全约束精确通过率（Exact Acc）、原子问答准确率 |
-| **盲审画质与伪影审计** | `96` | 分层抽取触发样本，无文本提示下仅审视成图质量 | 画质分 `Q` (1–10)、模糊率、鬼影率、接缝/拼贴率 |
-| **构图与背景保持度** | `812` | 全量首轮触发样本相对原生图 `A_native` 的结构一致性 | `DINOv3 ViT-S/16+`、`DINOv3 Spatial`、`SSIM`、`Layout16`、`Pixel L1` |
+| **Official GenEval (`mmdet`)** | `553 × 4 = 2,212` / 臂 | Mask2Former Swin-S + OpenAI `ViT-L-14` | 官方 6 类子任务宏平均准确率（`single_object`, `two_object`, `counting`, `colors`, `position`, `color_attr`）+ 同步墙钟/NFE/HBM |
+| **GenEval-VLM** | `553` | 独立 `Qwen3.8-27B`（+ `Qwen3-VL-8B` 复核） | 6 类宏平均准确率（Macro Acc） |
+| **GenEval++-VLM** | `280` | 独立 `Qwen3.8-27B`（+ `Qwen3-VL-8B` 复核） | 7 类多属性、多物体与空间-数量复合约束精确通过率（Exact Acc） |
+| **GenEval2-VLM** | `800` | 独立 `Qwen3.8-27B`（+ `Qwen3-VL-8B` 复核） | 高密度多约束组合场景全约束通过率（Exact Acc）与原子问答准确率 |
+| **盲审画质与伪影审计** | `96` | 独立 `Qwen3.8-27B` | 无提示盲审画质分 `Q` (1–10)、模糊率、鬼影率、接缝/拼贴率 |
+| **构图与背景保持度** | 全量首轮触发样本 | `DINOv3 ViT-S/16+` / 像素统计 | 相对原生图 `A_native` 的 `DINOv3`、`DINOv3 Spatial`、`SSIM`、`Layout16`、`Pixel L1` |

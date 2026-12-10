@@ -11,7 +11,8 @@
 ### 1.1 独立异族裁判与协议声明
 
 - **主榜裁判**：冻结 DiT 基座（Z-Image / SD3.5-Large）闭环推理期间的视觉审校器固定为冻结的 `Qwen3-VL-8B-Instruct`，统一多模态基座（BAGEL-7B-MoT / SenseNova-U1.5-8B-MoT）则直接复用其自身冻结理解支路（`bagel_self` / `u15_self`）实现零额外显存自反思；为杜绝“裁判与审校器同源”的评分偏差，全部四架构主榜对照均使用**独立异族的** `Qwen3.8-27B`（BF16，32 路 TP=2 并行推理）对 `1,633` 条提示词与 `n = 96` 盲审样本统一重新打分，同时汇报 `Qwen3-VL-8B-Instruct` 交叉复核结果。
-- **非官方 VLM 协议标注**：未部署在线 `mmdet` / Mask2Former+CLIP，本文所有得分均明确记为 `GenEval-VLM`（`553`）、`GenEval++-VLM`（`280`）与 `GenEval2-VLM`（`800`），仅在同一裁判口径下进行横向与消融比较。
+- **历史三基准 VLM 协议标注（第 2–10 节）**：第 2–10 节的 `v4.1 / v4.2` 全量三基准实验在部署官方 `mmdet` 之前完成，所有得分均明确记为 `GenEval-VLM`（`553`）、`GenEval++-VLM`（`280`）与 `GenEval2-VLM`（`800`），仅在同一裁判口径下进行横向与消融比较。
+- **官方 `mmdet` 统一评测协议（第 11 节）**：集群现已部署与上游 `djghosh13/geneval` 比特级一致的离线 `mmdet 2.28.2`（Mask2Former Swin-S）+ OpenAI `ViT-L-14` 打分环境（`geneval-mmdet`），第 11 节给出面向论文主榜的**四模型统一官方 GenEval（`553 × 4 = 2,212` 图 × 1/2/3/4 轮）+ UMM 自反思基线 + 同步速度审计**完整评测计划与目标产物清单。
 
 ### 1.2 对照实验定义
 
@@ -329,3 +330,94 @@ bash scripts/run_rebuttal_part2_all64.sh
 | **SD3.5-Large 8B**（双流潜空间 MMDiT） | 外置 8B（`~16.5 GB`） | `184.91M` / `+0.70 GB` | `42.87%` | `47.43%` | **`47.59%`（`+4.72 pp`, `v4.1 C_R2_kb_both`, #1）** | `85.63%` (`61.0%`) | `44.64%` | `12.50%` | `0.680`（`5.08×`） | `6.60 / 4.2%` |
 | **BAGEL-7B-MoT**（潜空间 UMM） | **内置自反思（`0 GB`）** | `228.33M` / `+0.90 GB` | `46.45%` | `49.36%` | **`49.58%`（`+3.13 pp`, `v4.2 C_R2_kb_both`, #1 vs `B_R2_kb_r2`）** | `89.10%` (`67.0%`) | `47.14%` | `12.50%` | `0.647`（`1.95×`） | `7.33 / 0.0%` |
 | **SenseNova-U1.5-8B-MoT**（像素空间 UMM） | **内置自反思（`0 GB`）** | `301.47M` / `+1.40 GB` | `61.46%` | `67.86%` | **`64.92%`（`+3.46 pp`, `v4.2 ef=0.6 C_R2_kb_both`）** | `98.53%` (`99.0%`) | `70.36%` | `25.88%` | `0.775`（`1.55×`） | `6.45 / 5.2%` |
+
+---
+
+## 11. 统一四模型官方 GenEval（`mmdet`）1/2/3/4 轮与 UMM 自反思基线评测计划及目标产物
+
+在完成两大统一多模态基座的最终重训（**BAGEL-7B-MoT `v4.3`** 与 **SenseNova-U1.5-8B-MoT `v4.3`**，均采用 `[0.04, 0.16]` 早窗口 + `no_tail4` + 可切换 Text-KV + `1.5 Epoch / 7,500` 步，已完成 64 卡训练）并建成集群官方 `geneval-mmdet` 评分环境后，本节定义面向论文主榜与多轮 Anytime Scaling 分析的**统一四模型官方 GenEval 评测计划与目标产物清单**。
+
+### 11.1 官方评测标准与环境配置
+
+- **官方提示词集与采样规模**：严格遵循 `djghosh13/geneval`（`prompts/evaluation_metadata.jsonl`）官方协议，**`553` 条提示词 × `4` 张/提示词 = `2,212` 张图/实验臂**（`512 × 512`, `bfloat16`，`base_seed = 42`，第 `(p, s)` 张图固定种子 `42 + 4p + s`）。
+- **官方打分器（`mmdet 2.28.2` + OpenAI `ViT-L-14`）**：
+  - 环境路径：`/data/zyd_workspace/bagel-LatentCoT/envs/geneval-mmdet`（`torch==2.1.2`, `mmcv-full==1.7.2` CPU-ops, `mmdet==2.28.2`, `open-clip-torch==2.26.1`, `clip-benchmark==1.6.2`）。
+  - 官方权重：`/data/zyd_workspace/models/geneval_mmdet/mask2former_swin-s-p4-w7-224_lsj_8x2_50e_coco.pth` 与 `ViT-L-14.pt`。
+  - CPU 并行加速：通过 [score_geneval_mmdet_mp.py](../scripts/score_geneval_mmdet_mp.py) 在 4 节点上以每节点 `64` 进程 × `4` 线程（共 `256` 常驻进程，每节点仅加载一次模型）运行，实测单臂 `2,212` 图约 **`~50 s`** 完成打分，指标计算与上游 `summary_scores.py` 严格一致（6 类子任务宏平均 `Overall`、`single_object`、`two_object`、`counting`、`colors`、`position`、`color_attr`）。
+- **同步单卡速度与显存审计**：[eval_geneval_4rounds.py](../scripts/eval_geneval_4rounds.py) 在所有阶段边界插入 `torch.npu.synchronize()`，逐样本记录 `R0..R4` 累计端到端墙钟耗时（含文本编码、前瞻预览、审校、编辑/重采、Keep-Best 择优与 VAE 解码）、精确骨干 NFE 与 `torch.npu.max_memory_allocated()` 峰值 HBM。
+
+### 11.2 四模型与 UMM 自反思基线完整评测矩阵
+
+| 评测套件（输出子目录） | 模型检查点 / 权重来源 | 闭环审校器 | 评测实验臂（每臂 `2,212` 图） | 关键推理设置与说明 |
+|---|---|---|---|---|
+| **`z_image_v41`** | `zimage_v4_phase2_early14_20261206/step_005000/corrector_ema.pt`（`196.12M`） | 同卡外置 `Qwen3-VL-8B`（`local_hf`） | `A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（共 `9` 臂） | 30 步、`p_0 = 0.24`、桥 `[0.06, 0.16]`、`no_tail2`、`ef = 1.0`；默认 `ZIMAGE_KB_R1 = 0`（`r2_only`，可置 `1` 统一切为全轮次 KB） |
+| **`sd35_v41`** | `sd35_v41_phase2_win0616_20261207/step_005000/corrector_ema.pt`（`184.91M`） | 同卡外置 `Qwen3-VL-8B`（`local_hf`） | `A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（共 `9` 臂） | 40 步、`p_0 = 0.24`、桥 `[0.06, 0.16]`、`no_tail2`、`ef = 1.0`；同卡 8B 实测峰值显存 `43.78 GB < 64 GB`；默认 `SD35_KB_R1 = 0`（可置 `1`） |
+| **`bagel_v43`** | `bagel_v43_kv_win0416_notail4_20261209/step_007500/corrector_ema.pt`（`210.76M`） | **内置 `bagel_self`（`0 GB` 额外显存）** | **Ours + Resample**：`A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（`9` 臂）<br>**UMM Baselines**：<br>• `Native_Think`（官方 `think=True` 前置思维链，`1` 臂）<br>• `UiG_R0..R4`（`QC-LY/UiG` 官方无训练分解+多轮全图编辑，`5` 臂）<br>• `UMM_base_R0..R4`（`UMM-Reflection` BAGEL-Self-Agentic V20 协议，`5` 臂）<br>• `UMM_rl_R0..R4`（`YijiaFan/UMM-Reflection-BAGEL-RL` 官放 RL 权重，`5` 臂）<br>（合计 **`25` 臂**） | 50 步、`p_0 = 0.30`、桥 `[0.04, 0.16]`、`no_tail4`、GEN-LoRA `r=96/α=32` + Text-KV `r=64/α=16`、`ef = 0.6`、`BAGEL_KB_R1 = 1`；连续回滚 `2` 轮早停。`UMM-Reflection` 严格复现上游持久化多轮 KV 缓存 + 强制前缀 + `ScoreFieldSchedule` 约束解码 |
+| **`u15_v43`** | `u15_v43_kv_win0416_notail4_20261209/step_007500/corrector_ema.pt`（`281.41M`） | **内置 `u15_self`（`0 GB` 额外显存）** | **Ours + Resample**：`A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（`9` 臂）<br>**UMM Baselines**：<br>• `Native_Think`（官方 `t2i_generate(think_mode=True)`，`1` 臂）<br>• `UiG_R0..R4`（`UiG` 提示词移植至 `U15SelfObserver` + 原生 `it2i_generate`，`5` 臂）<br>（合计 **`15` 臂**） | 50 步像素空间（`σ = 2.0`）、`p_0 = 0.34`、桥 `[0.04, 0.16]`、`no_tail4`、GEN-LoRA `r=96/α=24` + Text-KV `r=32/α=8`、`ef = 0.6`、`U15_KB_R1 = 1`；连续回滚 `2` 轮早停 |
+
+> **基线选型透明说明**：
+> - `UiG`（`QC-LY/UiG`）与 `UMM-Reflection`（`waltstephen/UMM-Reflection`, `arXiv:2609.35767`，已下载校验 `YijiaFan/UMM-Reflection-BAGEL-RL` `27.21 GiB` 完整权重）均为当前影响度最高的原生 UMM 多轮自反思代表作，且直接在 `BAGEL-7B-MoT` / `SenseNova-U1.5` 上端到端可跑通。
+> - `IRG`（`Osilly/Interleaving-Reasoning-Generation`, ICLR 2026）经核查其官方仓库与 HuggingFace（`Osilly/IRG`）**未释放任何预训练/微调权重**，评测脚本仅为占位说明，故仅纳入论文 Related Work 讨论，不作虚假复现。
+> - 总计 **`58` 个实验臂 × `2,212` 图 = `128,296` 张官方规范 PNG 图像**，全部在统一 64 卡 Ascend 910C 环境下产出与打分。
+
+### 11.3 `modelarts-qwen` 实卡冒烟标定（已 100% 通过）
+
+在启动 64 卡全量评测前，已在开发机空闲单卡（`modelarts-qwen` dev NPU 2/3）完成全 4 套件 + 全 UMM 基线 + 常驻池 `mmdet` 端到端冒烟验证（`pytest 28/28 passed`），单卡实测基线参考如下：
+
+- **Z-Image `v4.1`（同卡 8B）**：`A_native = 9.18 s`（`61 NFE`），`Peak HBM = 37.81 GB`；
+- **SD3.5-Large `v4.1`（同卡 8B）**：`A_native = 8.54 s`（`79 NFE`），`Peak HBM = 43.78 GB`；
+- **BAGEL `v4.3` vs UMM 基线**：`A_native = 9.91 s`（`28.83 GB`），`Native_Think = 20.40 s`，`UiG R0/R4 = 37.98 s / 58.63 s`（0 编辑）；高难度 `position/counting` 题上 `BAGEL v4.3 C_kb_R4 = 50.98 s`（vs `B_kb_R4 = 66.41 s`），而像素全图多轮重绘的 `UMM_base R4 = 127.11 s`、`UMM_rl R4 = 148.28 s`（且在无 Keep-Best 守卫时出现 `R0 50% → R2 100% → R3/R4 50%` 的过编辑回退）；
+- **SenseNova-U1.5 `v4.3` vs UMM 基线**：`A_native = 13.42 s`（`34.63 GB`），`Native_Think = 34.65 s`，`UiG` 触发 1 轮编辑即达 `67.80 s`，而 `U1.5 v4.3` 4 轮均值仅 `28.50 s`（vs `B_kb_R4 = 40.94 s`）。
+
+### 11.4 64 卡一键执行命令与分阶段开关
+
+```bash
+export VC_WORKER_HOSTS="host0,host1,host2,host3"
+export SUITE_BASE="/data/zyd_workspace/outputs/geneval_mmdet_4models_4rounds_20261210"
+
+# 全量 4 模型 + 全部 UMM 基线 + 4 节点 256 核官方 mmdet 打分（支持断点续跑）
+bash scripts/run_geneval_mmdet_4models64.sh
+
+# 可按需分阶段执行（均为 1 开启 / 0 跳过）：
+#   RUN_ZIMAGE=1 RUN_SD35=1 RUN_BAGEL=1 RUN_BAGEL_BASELINES=1 RUN_BAGEL_UMM_RL=1 \
+#   RUN_U15=1 RUN_U15_BASELINES=1 RUN_SCORE=1 INCLUDE_B=1 \
+#   ZIMAGE_KB_R1=0 SD35_KB_R1=0 BAGEL_KB_R1=1 U15_KB_R1=1 \
+#   bash scripts/run_geneval_mmdet_4models64.sh
+```
+
+> **64 卡预计总耗时（估算）**：每卡仅需处理 `2,212 / 64 ≈ 35` 张样本轨迹。预计 `z_image_v41` ~20 min、`sd35_v41` ~25 min、`bagel_v43`（Ours + Resample + 4 套 UMM 基线）~90–120 min、`u15_v43`（Ours + Resample + 2 套 UMM 基线）~60–80 min、4 节点 256 核官方 `mmdet` 全量 58 臂打分 ~50 min，全程无人值守约 **4–5 小时**完成且任意节点中断均可秒级跳过已完成样本与分片。
+
+### 11.5 目标产物清单（Target Deliverables）
+
+评测完成后，`${SUITE_BASE}` 下将自动产出以下标准化、可复现、可直接入论文的完整产物：
+
+```text
+${SUITE_BASE}/
+├── ALL_4MODELS_GENEVAL_MMDET_SUMMARY.md      # [产物 1] 跨四模型统一官方 GenEval + 同步时延总榜单（Markdown）
+├── ALL_4MODELS_GENEVAL_MMDET_SUMMARY.json    # [产物 2] 跨四模型结构化机器可读总表（供自动绘图脚本直读）
+├── ALL_DONE                                  # 完成标志文件
+└── <suite> ∈ {z_image_v41, sd35_v41, bagel_v43, u15_v43}/
+    ├── summary_mmdet.md                      # [产物 3] 单套件官方 mmdet 6 子类 + Overall + Avg Wall 榜单
+    ├── summary_mmdet.json                    # [产物 4] 单套件官方 mmdet 精确指标（含每类 correct/total）
+    ├── timing_summary.md                     # [产物 5] 同步单卡墙钟均值/中位数、平均 NFE、Peak HBM 审计表
+    ├── timing_summary.json                   # [产物 6] 时延/显存 + 触发率/回滚率/parse_valid_rate 诊断 JSON
+    ├── mmdet_scores/
+    │   ├── <arm>.jsonl                       # [产物 7] 官方逐图检测明细（2,212 行/臂，含物体框/颜色/位置判定）
+    │   └── <arm>.summary.json                # 单臂官方 summary_scores.py 等价摘要
+    ├── timing_shards/
+    │   └── <mode>_r00..r63.jsonl             # [产物 8] 64 卡逐样本完整轨迹日志（轮次耗时、NFE、回滚轮次、控制器原文）
+    └── arms/
+        └── <arm>/00000..00552/
+            ├── metadata.jsonl                # 官方 GenEval 样本元数据
+            └── samples/00000..00003.png      # [产物 9] 官方目录布局原始 512x512 PNG 成图档案（可直接抽图做可视化）
+```
+
+**目标产物 → 论文主图表映射**：
+
+| 目标产物 | 对应论文表格 / 图表 | 核心科学论证点 |
+|---|---|---|
+| `ALL_4MODELS_GENEVAL_MMDET_SUMMARY.{md,json}` | **Table 1（主表）**：4 架构官方 GenEval `mmdet` 总表（`A_native` vs `B_kb` vs `Ours C_kb`） | 证明观测-编辑解耦框架在单流 DiT、双流 MMDiT、潜空间 UMM、像素空间 UMM 上均获官方 `mmdet` 显著增益且 0 额外显存适配 UMM |
+| `bagel_v43/summary_mmdet.md` + `u15_v43/summary_mmdet.md` | **Table 2（UMM 基线对照表）**：Ours vs `Native-Think` vs `UiG` vs `UMM-Reflection (base / RL)` | 在同等官方 `mmdet` 口径下对比单模型自反思精度、显存与 **2×–6× 墙钟加速比** |
+| 各套件 `summary_mmdet.json` + `timing_summary.json` | **Figure 1（1–4 轮 Anytime Monotonicity 曲线 & 精度-时延 Pareto 前沿）** | 展示 `R0 → R1 → R2 → R3 → R4` 严格单调不回退（对比 `UMM-Reflection` 无 Keep-Best 在 R3/R4 的过编辑回退与时延爆炸） |
+| `timing_summary.json` + `timing_shards/*.jsonl` | **Table 3（系统效率与显存审计表）** | 同步单卡墙钟、平均 NFE、Peak HBM、触发率与连续回滚早停收益 |
+| `arms/<arm>/00000..00552/samples/*.png` + `mmdet_scores/*.jsonl` | **Figure 2（质性多轮演进对比图）** & `gallery/` 更新 | 同提示词同种子下 `A_native` / `B_kb` / `UiG` / `UMM-RL` / `Ours (R1..R4)` 构图保持与缺陷修复直观对比 |

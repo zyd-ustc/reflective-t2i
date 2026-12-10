@@ -46,9 +46,9 @@ U15_CKPT="${U15_CKPT:-${OUT_ROOT}/u15_v43_kv_win0416_notail4_20261209/step_00750
 UMM_RL_DIR="${UMM_RL_DIR:-/data/zyd_workspace/models/UMM-Reflection-BAGEL-RL}"
 QWEN8B_DIR="${QWEN8B_DIR:-/data/zyd_workspace/models/Qwen3-VL-8B-Instruct}"
 
-# Keep-Best R1 flags (r2_only for external 8B DiT models; kb-r1 enabled for MoT Self-Observers)
-ZIMAGE_KB_R1="${ZIMAGE_KB_R1:-0}"
-SD35_KB_R1="${SD35_KB_R1:-0}"
+# Keep-Best R1 flags (unified Keep-Best across R1..R4 for all 4 models -> strict Anytime Monotonicity)
+ZIMAGE_KB_R1="${ZIMAGE_KB_R1:-1}"
+SD35_KB_R1="${SD35_KB_R1:-1}"
 BAGEL_KB_R1="${BAGEL_KB_R1:-1}"
 U15_KB_R1="${U15_KB_R1:-1}"
 

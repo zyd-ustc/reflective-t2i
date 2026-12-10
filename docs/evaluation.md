@@ -350,8 +350,8 @@ bash scripts/run_rebuttal_part2_all64.sh
 
 | 评测套件（输出子目录） | 模型检查点 / 权重来源 | 闭环审校器 | 评测实验臂（每臂 `2,212` 图） | 关键推理设置与说明 |
 |---|---|---|---|---|
-| **`z_image_v41`** | `zimage_v4_phase2_early14_20261206/step_005000/corrector_ema.pt`（`196.12M`） | 同卡外置 `Qwen3-VL-8B`（`local_hf`） | `A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（共 `9` 臂） | 30 步、`p_0 = 0.24`、桥 `[0.06, 0.16]`、`no_tail2`、`ef = 1.0`；默认 `ZIMAGE_KB_R1 = 0`（`r2_only`，可置 `1` 统一切为全轮次 KB） |
-| **`sd35_v41`** | `sd35_v41_phase2_win0616_20261207/step_005000/corrector_ema.pt`（`184.91M`） | 同卡外置 `Qwen3-VL-8B`（`local_hf`） | `A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（共 `9` 臂） | 40 步、`p_0 = 0.24`、桥 `[0.06, 0.16]`、`no_tail2`、`ef = 1.0`；同卡 8B 实测峰值显存 `43.78 GB < 64 GB`；默认 `SD35_KB_R1 = 0`（可置 `1`） |
+| **`z_image_v41`** | `zimage_v4_phase2_early14_20261206/step_005000/corrector_ema.pt`（`196.12M`） | 同卡外置 `Qwen3-VL-8B`（`local_hf`） | `A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（共 `9` 臂） | 30 步、`p_0 = 0.24`、桥 `[0.06, 0.16]`、`no_tail2`、`ef = 1.0`；统一开启全轮次 Keep-Best（`ZIMAGE_KB_R1 = 1`），连续回滚 `2` 轮早停 |
+| **`sd35_v41`** | `sd35_v41_phase2_win0616_20261207/step_005000/corrector_ema.pt`（`184.91M`） | 同卡外置 `Qwen3-VL-8B`（`local_hf`） | `A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（共 `9` 臂） | 40 步、`p_0 = 0.24`、桥 `[0.06, 0.16]`、`no_tail2`、`ef = 1.0`；同卡 8B 实测峰值显存 `43.78 GB < 64 GB`；统一开启全轮次 Keep-Best（`SD35_KB_R1 = 1`），连续回滚 `2` 轮早停 |
 | **`bagel_v43`** | `bagel_v43_kv_win0416_notail4_20261209/step_007500/corrector_ema.pt`（`210.76M`） | **内置 `bagel_self`（`0 GB` 额外显存）** | **Ours + Resample**：`A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（`9` 臂）<br>**UMM Baselines**：<br>• `Native_Think`（官方 `think=True` 前置思维链，`1` 臂）<br>• `UiG_R0..R4`（`QC-LY/UiG` 官方无训练分解+多轮全图编辑，`5` 臂）<br>• `UMM_base_R0..R4`（`UMM-Reflection` BAGEL-Self-Agentic V20 协议，`5` 臂）<br>• `UMM_rl_R0..R4`（`YijiaFan/UMM-Reflection-BAGEL-RL` 官放 RL 权重，`5` 臂）<br>（合计 **`25` 臂**） | 50 步、`p_0 = 0.30`、桥 `[0.04, 0.16]`、`no_tail4`、GEN-LoRA `r=96/α=32` + Text-KV `r=64/α=16`、`ef = 0.6`、`BAGEL_KB_R1 = 1`；连续回滚 `2` 轮早停。`UMM-Reflection` 严格复现上游持久化多轮 KV 缓存 + 强制前缀 + `ScoreFieldSchedule` 约束解码 |
 | **`u15_v43`** | `u15_v43_kv_win0416_notail4_20261209/step_007500/corrector_ema.pt`（`281.41M`） | **内置 `u15_self`（`0 GB` 额外显存）** | **Ours + Resample**：`A_native`、`C_kb_R1..R4`、`B_kb_R1..R4`（`9` 臂）<br>**UMM Baselines**：<br>• `Native_Think`（官方 `t2i_generate(think_mode=True)`，`1` 臂）<br>• `UiG_R0..R4`（`UiG` 提示词移植至 `U15SelfObserver` + 原生 `it2i_generate`，`5` 臂）<br>（合计 **`15` 臂**） | 50 步像素空间（`σ = 2.0`）、`p_0 = 0.34`、桥 `[0.04, 0.16]`、`no_tail4`、GEN-LoRA `r=96/α=24` + Text-KV `r=32/α=8`、`ef = 0.6`、`U15_KB_R1 = 1`；连续回滚 `2` 轮早停 |
 
@@ -378,10 +378,10 @@ export SUITE_BASE="/data/zyd_workspace/outputs/geneval_mmdet_4models_4rounds_202
 # 全量 4 模型 + 全部 UMM 基线 + 4 节点 256 核官方 mmdet 打分（支持断点续跑）
 bash scripts/run_geneval_mmdet_4models64.sh
 
-# 可按需分阶段执行（均为 1 开启 / 0 跳过）：
+# 可按需分阶段执行（均为 1 开启 / 0 跳过；四模型默认统一全轮次 Keep-Best）：
 #   RUN_ZIMAGE=1 RUN_SD35=1 RUN_BAGEL=1 RUN_BAGEL_BASELINES=1 RUN_BAGEL_UMM_RL=1 \
 #   RUN_U15=1 RUN_U15_BASELINES=1 RUN_SCORE=1 INCLUDE_B=1 \
-#   ZIMAGE_KB_R1=0 SD35_KB_R1=0 BAGEL_KB_R1=1 U15_KB_R1=1 \
+#   ZIMAGE_KB_R1=1 SD35_KB_R1=1 BAGEL_KB_R1=1 U15_KB_R1=1 \
 #   bash scripts/run_geneval_mmdet_4models64.sh
 ```
 

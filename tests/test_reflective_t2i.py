@@ -2077,3 +2077,94 @@ def test_no_tail_k_layer_scope_and_v43_policy_guards():
     assert dec.action == "none"
 
 
+def test_geneval_4rounds_parsers_timing_and_mmdet_summary(tmp_path):
+    from scripts.eval_geneval_4rounds import (
+        _parse_uig_eval,
+        _parse_umm_controller_output,
+        _summarize_timing,
+    )
+    from scripts.score_geneval_mmdet_mp import _format_suite_markdown, summarize_results
+
+    # 1. UiG evaluation output parser
+    assert _parse_uig_eval("<think>looks fine</think>\nMATCH: The image successfully represents the prompt.") == (False, "")
+    assert _parse_uig_eval("<think>wrong color</think>\nEDIT_NEEDED: Change the car to red.") == (True, "Change the car to red.")
+    assert _parse_uig_eval("The image matches the prompt successfully.") == (False, "")
+
+    # 2. UMM-Reflection controller parser
+    assert _parse_umm_controller_output(
+        "<think>\n[CURRENT_ROUND] Round#0\n[SCORE] 5/10\n[ACTION] edit\n[THINKING] missing apple\n"
+        "[SOURCE_IMAGE] Image #0\n</think>\n[EDIT] Add one red apple on the right"
+    ) == ("edit", "Add one red apple on the right")
+    assert _parse_umm_controller_output(
+        "<think>\n[CURRENT_ROUND] Round#1\n[SCORE] 10/10\n[ACTION] done\n[THINKING] complete\n"
+        "[SOURCE_IMAGE] Image #1\n</think>\n[EDIT] None"
+    ) == ("done", "")
+    assert _parse_umm_controller_output(
+        "<think>\n[ACTION] edit\n</think>\n[EDIT] None"
+    ) == ("done", "")
+
+    # 3. Synchronized timing summarizer (including idempotent resume deduplication)
+    tdir = tmp_path / "suite" / "timing_shards"
+    tdir.mkdir(parents=True)
+    rows = [
+        {
+            "mode": "reflective",
+            "prompt_idx": 0,
+            "sample_idx": 0,
+            "r1_triggered": True,
+            "c_rolled_back": [],
+            "c_round_times": {"R0": 10.0, "R1": 14.0, "R2": 16.0},
+            "c_round_nfes": {"R0": 80, "R1": 105, "R2": 105},
+            "b_round_times": {"R1": 21.0, "R2": 23.0},
+            "peak_hbm_gb": 32.5,
+        },
+        # Duplicate (0, 0) from resumed run supersedes earlier entry
+        {
+            "mode": "reflective",
+            "prompt_idx": 0,
+            "sample_idx": 0,
+            "r1_triggered": True,
+            "c_rolled_back": [1],
+            "c_round_times": {"R0": 10.0, "R1": 15.0, "R2": 17.0},
+            "c_round_nfes": {"R0": 80, "R1": 108, "R2": 108},
+            "b_round_times": {"R1": 22.0, "R2": 24.0},
+            "peak_hbm_gb": 33.0,
+        },
+        {"mode": "native_think", "arm": "Native_Think", "prompt_idx": 0, "sample_idx": 0, "wall_sec": 12.5, "peak_hbm_gb": 29.0},
+        {"mode": "uig", "prompt_idx": 0, "sample_idx": 0, "edits_done": 2, "round_times": {"R0": 12.0, "R1": 26.0, "R2": 40.0}, "peak_hbm_gb": 30.0},
+        {"mode": "umm_reflection", "arm": "UMM_rl", "prompt_idx": 0, "sample_idx": 0, "edits_done": 1, "parse_valid": True, "round_times": {"R0": 11.0, "R1": 24.0, "R2": 26.0}, "peak_hbm_gb": 31.0},
+    ]
+    (tdir / "all_r00.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    _summarize_timing(tmp_path / "suite")
+    tsumm = json.loads((tmp_path / "suite" / "timing_summary.json").read_text(encoding="utf-8"))
+    assert tsumm["arms"]["A_native"]["samples"] == 1
+    assert tsumm["arms"]["C_kb_R1"]["mean_wall_sec"] == pytest.approx(15.0)
+    assert tsumm["arms"]["C_kb_R1"]["mean_nfe"] == pytest.approx(108.0)
+    assert tsumm["arms"]["UiG_R2"]["mean_wall_sec"] == pytest.approx(40.0)
+    assert tsumm["arms"]["UMM_rl_R1"]["mean_wall_sec"] == pytest.approx(24.0)
+    assert tsumm["diagnostics"]["reflective"]["r1_trigger_rate"] == pytest.approx(1.0)
+    assert tsumm["diagnostics"]["reflective"]["r1_rollback_rate_of_triggered"] == pytest.approx(1.0)
+    assert tsumm["diagnostics"]["UMM_rl"]["parse_valid_rate"] == pytest.approx(1.0)
+
+    # 4. Official mmdet macro-average summarizer + Markdown leaderboard
+    res_path = tmp_path / "mmdet_results.jsonl"
+    mmdet_rows = [
+        {"filename": "00000/samples/00000.png", "tag": "single_object", "metadata": '{"prompt":"a dog"}', "correct": True},
+        {"filename": "00000/samples/00001.png", "tag": "single_object", "metadata": '{"prompt":"a dog"}', "correct": True},
+        {"filename": "00001/samples/00000.png", "tag": "counting", "metadata": '{"prompt":"two dogs"}', "correct": True},
+        {"filename": "00001/samples/00001.png", "tag": "counting", "metadata": '{"prompt":"two dogs"}', "correct": False},
+    ]
+    res_path.write_text("\n".join(json.dumps(r) for r in mmdet_rows) + "\n", encoding="utf-8")
+    msumm = summarize_results(res_path)
+    assert msumm["total_images"] == 4
+    assert msumm["total_prompts"] == 2
+    assert msumm["correct_images_pct"] == pytest.approx(75.0)
+    assert msumm["correct_prompts_pct"] == pytest.approx(100.0)
+    assert msumm["tasks"]["single_object"]["accuracy_pct"] == pytest.approx(100.0)
+    assert msumm["tasks"]["counting"]["accuracy_pct"] == pytest.approx(50.0)
+    assert msumm["overall"] == pytest.approx(75.0)
+    md = _format_suite_markdown({"C_kb_R1": msumm}, tsumm["arms"])
+    assert "`C_kb_R1`" in md and "`75.00%`" in md and "`15.00 s`" in md
+
+
+

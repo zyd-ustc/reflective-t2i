@@ -12,11 +12,14 @@ Run with `/data/zyd_workspace/bagel-LatentCoT/envs/geneval-mmdet/bin/python` and
 from __future__ import annotations
 
 import argparse
+import atexit
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -29,6 +32,28 @@ DEFAULT_MODEL_CONFIG = (
 DEFAULT_CLIP_PT = "/data/zyd_workspace/models/geneval_mmdet/ViT-L-14.pt"
 
 _WORKER_MOD = None
+_YAPF_PREWARMED = False
+
+
+def _prewarm_yapf_cache() -> None:
+    """Pre-warm yapf's grammar cache once in the parent process under a private XDG_CACHE_HOME.
+
+    Prevents two failure modes when fanning out 64 workers/node across 4 nodes:
+      1. 64 workers concurrently writing `~/.cache/YAPF/*.pickle` -> `EOFError: Ran out of input`.
+      2. Stale 0-byte corrupted pickle left in `~/.cache/YAPF/` from an earlier interrupted run.
+    Does not import `torch`, keeping subsequent `fork()` OpenMP-safe.
+    """
+    global _YAPF_PREWARMED
+    if _YAPF_PREWARMED:
+        return
+    cache_dir = tempfile.mkdtemp(prefix=f"mmdet_xdg_cache_{os.getpid()}_")
+    os.environ["XDG_CACHE_HOME"] = cache_dir
+    atexit.register(shutil.rmtree, cache_dir, True)
+    try:
+        import yapf  # noqa: F401
+    except Exception:
+        pass
+    _YAPF_PREWARMED = True
 
 
 def _init_worker(
@@ -62,6 +87,7 @@ def _init_worker(
         },
     )
     det, clip_bundle, classnames = mod.load_models(args)
+    mod.args = args
     mod.object_detector = det
     mod.clip_model, mod.transform, mod.tokenizer = clip_bundle
     mod.classnames = classnames
@@ -70,6 +96,37 @@ def _init_worker(
     mod.MAX_OBJECTS = int(args.options.get("max_objects", 16))
     mod.NMS_THRESHOLD = float(args.options.get("max_overlap", 1.0))
     mod.POSITION_THRESHOLD = float(args.options.get("position_threshold", 0.1))
+
+    # Avoid spawning nested DataLoader(num_workers=4) child processes inside each
+    # ProcessPoolExecutor worker (OpenMP fork hazard + unnecessary fork overhead for 1-3 crops).
+    # Logic and tensors are bit-exact identical to upstream `evaluate_images.py`.
+    def _color_classification_inproc(image, bboxes, classname):
+        if classname not in mod.COLOR_CLASSIFIERS:
+            mod.COLOR_CLASSIFIERS[classname] = mod.zsc.zero_shot_classifier(
+                mod.clip_model,
+                mod.tokenizer,
+                mod.COLORS,
+                [
+                    f"a photo of a {{c}} {classname}",
+                    f"a photo of a {{c}}-colored {classname}",
+                    f"a photo of a {{c}} object",
+                ],
+                mod.DEVICE,
+                amp=(mod.DEVICE == "cuda"),
+            )
+        clf = mod.COLOR_CLASSIFIERS[classname]
+        dataloader = torch.utils.data.DataLoader(
+            mod.ImageCrops(image, bboxes),
+            batch_size=16,
+            num_workers=0,
+        )
+        with torch.no_grad():
+            pred, _ = mod.zsc.run_classification(
+                mod.clip_model, clf, dataloader, mod.DEVICE, amp=(mod.DEVICE == "cuda")
+            )
+            return [mod.COLORS[index.item()] for index in pred.argmax(1)]
+
+    mod.color_classification = _color_classification_inproc
     _WORKER_MOD = mod
 
 
@@ -241,9 +298,11 @@ def score_single_arm(
                     flush=True,
                 )
     elif eff_workers == 1:
+        _prewarm_yapf_cache()
         _init_worker(geneval_eval_dir, model_path, model_config, clip_pretrained, threads_per_worker)
         all_rows = _score_prompt_chunk(chunks[0])
     else:
+        _prewarm_yapf_cache()
         with ProcessPoolExecutor(
             max_workers=eff_workers,
             initializer=_init_worker,
@@ -381,6 +440,7 @@ def main() -> None:
         pool_workers = 1
 
     if need_pool and pool_workers > 1:
+        _prewarm_yapf_cache()
         with ProcessPoolExecutor(
             max_workers=pool_workers,
             initializer=_init_worker,
